@@ -1,0 +1,30 @@
+# Test-only clients at fixed addresses: one inside the trusted LB range, one outside.
+x-client: &client
+  image: python@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8
+  command: [sleep, infinity]
+  init: true
+  user: "65534:65534"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  volumes:
+    - ./tests/lb_probe.py:/app/lb_probe.py:ro
+services:
+  waf:
+    volumes:
+      - ./tests/admin-ips.txt:/etc/modsecurity.d/waf-admin-ips.txt:ro
+  fake-lb:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.99.10
+  outsider:
+    <<: *client
+    networks:
+      default:
+        ipv4_address: 172.30.99.40
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24

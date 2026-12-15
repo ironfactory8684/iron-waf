@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+certs/*
+!certs/.gitkeep
+.test-output/
+__pycache__/
+*.pyc
+.DS_Store
+geoip/*
+admin-ips.log
+archive-sync.log
+admin-ips.applied
+!geoip/.gitkeep

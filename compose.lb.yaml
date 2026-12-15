@@ -1,0 +1,14 @@
+# The LB terminates TLS and the WAF serves private HTTP only. Requires Compose 2.24+.
+# Never combine with compose.tls.yaml.
+services:
+  waf:
+    ports: !override
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTP_PORT:-8080}:8080"
+    environment:
+      HTTP_PUBLIC_PORT: "80"
+      HTTPS_PUBLIC_PORT: "443"
+      LB_CIDR_1: "${LB_CIDR_1:?Set LB_CIDR_1 to the first LB subnet}"
+      LB_CIDR_2: "${LB_CIDR_2:?Set LB_CIDR_2 to the second LB subnet}"
+      PROXY_READ_TIMEOUT: "${PROXY_READ_TIMEOUT:-3600s}"
+    volumes:
+      - ./nginx/trust.lb.conf.template:/etc/nginx/templates/conf.d/trust.conf.template:ro

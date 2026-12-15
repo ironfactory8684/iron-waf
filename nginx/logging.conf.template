@@ -1,0 +1,6 @@
+# Omit URLs, query strings, cookies, tokens and payloads from access logs.
+log_format waf_waf escape=json '{"time":"$time_iso8601","request_id":"$request_id",'
+    '"method":"$request_method","status":$status,"bytes":$body_bytes_sent,'
+    '"duration":$request_time,"upstream":"$upstream_response_time"}';
+access_log /dev/stdout waf_waf;
+error_log /dev/stderr warn;

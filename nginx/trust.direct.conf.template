@@ -1,0 +1,4 @@
+# Direct entry: this WAF is the first trusted hop, so client-supplied headers are ignored.
+map $scheme $waf_forwarded_proto {
+    default $scheme;
+}

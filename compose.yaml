@@ -1,0 +1,83 @@
+name: waf
+services:
+  waf:
+    # Official multi-platform image, pinned to the manifest tested on 2026-11-05.
+    # Contents: CRS 4.30.0, ModSecurity 3.0.17, Nginx 1.30.6. Update with scripts/check_updates.py.
+    image: owasp/modsecurity-crs@sha256:7698c48a41a43138ae317feeec964d1515b861cc1d9e50617bc1cdfe9f314e1d
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTP_PORT:-8080}:8080"
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTPS_PORT:-8443}:8443"
+    environment:
+      BACKEND: "${BACKEND:?Set BACKEND in .env or use scripts/demo.sh}"
+      SERVER_NAME: "${SERVER_NAME:-localhost}"
+      PORT: "8080"
+      PROXY_READ_TIMEOUT: "${PROXY_READ_TIMEOUT:-300s}"
+      # Per client IP. A browser page load fetches many assets; login paths get a tight bucket.
+      RATE_LIMIT_SITE: "${RATE_LIMIT_SITE:-30r/s}"
+      RATE_LIMIT_SITE_BURST: "${RATE_LIMIT_SITE_BURST:-300}"
+      RATE_LIMIT_AUTH: "${RATE_LIMIT_AUTH:-10r/m}"
+      RATE_LIMIT_AUTH_BURST: "${RATE_LIMIT_AUTH_BURST:-10}"
+      CONN_LIMIT_PER_IP: "${CONN_LIMIT_PER_IP:-100}"
+      RATE_LIMIT_DRY_RUN: "${RATE_LIMIT_DRY_RUN:-off}"
+      LIMIT_LOG: /dev/stdout
+      SSL_PORT: "8443"
+      HTTP_PUBLIC_PORT: "${HTTP_PORT:-8080}"
+      HTTPS_PUBLIC_PORT: "${HTTPS_PORT:-8443}"
+      NGINX_ALWAYS_TLS_REDIRECT: "${NGINX_ALWAYS_TLS_REDIRECT:-off}"
+      MODSEC_RULE_ENGINE: "${MODSEC_RULE_ENGINE:-DetectionOnly}"
+      BLOCKING_PARANOIA: "1"
+      ANOMALY_INBOUND: "5"
+      ALLOWED_METHODS: "GET HEAD POST OPTIONS PUT PATCH DELETE"
+      MODSEC_REQ_BODY_ACCESS: "On"
+      MODSEC_REQ_BODY_LIMIT: "${REQUEST_BODY_LIMIT:-52428800}"
+      REQUEST_BODY_LIMIT: "${REQUEST_BODY_LIMIT:-52428800}"
+      MODSEC_REQ_BODY_NOFILES_LIMIT: "${REQUEST_BODY_NOFILES_LIMIT:-1048576}"
+      MODSEC_REQ_BODY_LIMIT_ACTION: "Reject"
+      # JSON responses only, for the honeytoken leak rule (custom.conf 10130). SSE, HTML and downloads have other
+      # types, so they keep streaming unbuffered. CRS response rules stay off; nothing outbound is ever blocked.
+      MODSEC_RESP_BODY_ACCESS: "On"
+      MODSEC_RESP_BODY_MIMETYPE: "application/json"
+      MODSEC_RESP_BODY_LIMIT: "1048576"
+      MODSEC_RESP_BODY_LIMIT_ACTION: "ProcessPartial"
+      SKIP_RESPONSE_ANALYSIS: "1"
+      MODSEC_AUDIT_ENGINE: "RelevantOnly"
+      MODSEC_AUDIT_LOG: /dev/stdout
+      MODSEC_AUDIT_LOG_FORMAT: Native
+      # Do not record whole request/response headers or bodies. Rule matches in H
+      # and Nginx error logs can still contain sensitive fragments.
+      MODSEC_AUDIT_LOG_PARTS: AHZ
+      MODSEC_DEBUG_LOGLEVEL: "0"
+      MODSEC_UPLOAD_KEEP_FILES: "Off"
+      PROXY_SSL: "off"
+      NGINX_WORKER_PROCESSES: "2"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    volumes:
+      - ./nginx/default.conf.template:/etc/nginx/templates/conf.d/default.conf.template:ro
+      - ./nginx/logging.conf.template:/etc/nginx/templates/conf.d/logging.conf.template:ro
+      - ./nginx/trust.direct.conf.template:/etc/nginx/templates/conf.d/trust.conf.template:ro
+      - ./nginx/limits.conf.template:/etc/nginx/templates/conf.d/limits.conf.template:ro
+      - ./nginx/proxy_backend.conf.template:/etc/nginx/templates/includes/proxy_backend.conf.template:ro
+      - ./rules/before-crs.conf:/opt/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf:ro
+      - ./rules/custom.conf:/opt/owasp-crs/rules/REQUEST-899-CUSTOM.conf:ro
+      - ./rules/admin-ips.txt:/etc/modsecurity.d/waf-admin-ips.txt:ro
+      # Fake members' emails/phones planted in the DB. Point to a file outside the repository on the server.
+      - ${HONEYTOKENS_FILE:-./rules/honeytokens.txt}:/etc/modsecurity.d/waf-honeytokens.txt:ro
+    healthcheck:
+      test: [CMD-SHELL, 'curl -fsS http://127.0.0.1:8080/healthz > /dev/null']
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cpus: "${WAF_CPUS:-2}"
+    mem_limit: "${WAF_MEMORY:-1g}"
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

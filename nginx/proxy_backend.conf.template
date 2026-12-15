@@ -1,0 +1,31 @@
+proxy_http_version 1.1;
+proxy_set_header Host $http_host;
+# The origin has no WebSocket endpoint, so upgrade headers are dropped. Add client-sent headers the origin must
+# never trust (internal identity headers etc.) here as proxy_set_header <Name> "";
+proxy_set_header Upgrade "";
+proxy_set_header Sec-WebSocket-Key "";
+proxy_set_header Connection close;
+proxy_set_header Proxy "";
+proxy_set_header Accept-Encoding $waf_accept_encoding;
+# Headers that make some origins skip middleware (CVE-2025-29927) or route to another path than the one inspected here.
+proxy_set_header X-Middleware-Subrequest "";
+proxy_set_header X-Original-URL "";
+proxy_set_header X-Rewrite-URL "";
+# This deployment is the first trusted HTTP hop. Never append client-supplied IPs.
+proxy_set_header Forwarded "";
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Host $http_host;
+proxy_set_header X-Forwarded-Port $waf_forwarded_port;
+proxy_set_header X-Forwarded-Proto $waf_forwarded_proto;
+proxy_set_header X-Request-ID $request_id;
+proxy_hide_header X-Request-ID;
+add_header X-Request-ID $request_id always;
+proxy_buffering off;
+proxy_cache off;
+proxy_request_buffering on;
+proxy_connect_timeout 5s;
+proxy_read_timeout ${PROXY_READ_TIMEOUT};
+proxy_send_timeout 60s;
+proxy_redirect off;
+proxy_pass ${BACKEND};

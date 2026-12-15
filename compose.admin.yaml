@@ -1,0 +1,86 @@
+# Admin UI with reports and alerts, published on loopback only. Reach it through an SSH tunnel.
+# Read-only except the time-limited admin IP list, which scripts/admin_ip.py applies from the host.
+# Audit events move from container stdout to a size-limited tmpfs that the UI ingests.
+x-python: &python
+  image: python@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+services:
+  waf:
+    environment:
+      MODSEC_AUDIT_LOG: /var/log/waf/audit.log
+      MODSEC_AUDIT_LOG_FORMAT: JSON
+      LIMIT_LOG: /var/log/waf/limited.log
+    volumes:
+      - waf-audit:/var/log/waf
+  admin-init:
+    <<: *python
+    # Fresh named volumes are root-owned; the UI runs as the WAF UID to trim the shared log.
+    command: [python, -c, "import os; os.chown('/data', 101, 101)"]
+    user: "0:0"
+    cap_add: [CHOWN]
+    volumes:
+      - admin-data:/data
+  admin:
+    <<: *python
+    command: [python, -B, /app/app.py]
+    restart: unless-stopped
+    user: "101:101"
+    depends_on:
+      admin-init:
+        condition: service_completed_successfully
+      # Starting before the WAF is healthy would send a false "WAF down" alert.
+      waf:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-18090}:8090"
+    environment:
+      # One entry per person: name=scrypt:..., comma separated. Create with: python3 admin/app.py hash <name>
+      ADMIN_USERS: "${ADMIN_USERS:?Create entries with: python3 admin/app.py hash <name>}"
+      ADMIN_ROTATE_BYTES: "${ADMIN_ROTATE_BYTES:-8388608}"
+      ADMIN_RETENTION_DAYS: "${ADMIN_RETENTION_DAYS:-30}"
+      ADMIN_MAX_EVENTS: "${ADMIN_MAX_EVENTS:-100000}"
+      ADMIN_ARCHIVE_DAYS: "${ADMIN_ARCHIVE_DAYS:-365}"
+      ADMIN_ARCHIVE_DAY_MB: "${ADMIN_ARCHIVE_DAY_MB:-200}"
+      # Slack-compatible incoming webhook ({"text": ...}). Empty: alerts are only shown in the UI.
+      ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
+      ALERT_INTERVAL: "${ALERT_INTERVAL:-60}"
+      ALERT_SPIKE_EVENTS: "${ALERT_SPIKE_EVENTS:-200}"
+      GEOIP_ATTRIBUTION: "${GEOIP_ATTRIBUTION:-IP Geolocation by DB-IP (CC BY 4.0)}"
+      MODSEC_RULE_ENGINE: "${MODSEC_RULE_ENGINE:-DetectionOnly}"
+      SERVER_NAME: "${SERVER_NAME:-localhost}"
+      REQUEST_BODY_LIMIT: "${REQUEST_BODY_LIMIT:-52428800}"
+      REQUEST_BODY_NOFILES_LIMIT: "${REQUEST_BODY_NOFILES_LIMIT:-1048576}"
+    volumes:
+      - ./admin/app.py:/app/app.py:ro
+      - ./rules/before-crs.conf:/app/before-crs.conf:ro
+      # The admin IP list the WAF has loaded, to show which temporary entries are applied yet.
+      - ./rules/admin-ips.txt:/app/admin-ips.txt:ro
+      - waf-audit:/audit
+      - admin-data:/data
+      # Optional country range CSV (see README). The newest *.csv or *.csv.gz is loaded.
+      - ${GEOIP_DIR:-./geoip}:/geo:ro
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8090/livez', headers={'Host': 'localhost'}), timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    cpus: "0.5"
+    # Country ranges take about 60 MB when loaded.
+    mem_limit: 384m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "2"
+volumes:
+  # Bounded so a flood cannot fill the disk. When full, requests still pass and audit lines drop.
+  waf-audit:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=101,gid=101,mode=0750"
+  admin-data:

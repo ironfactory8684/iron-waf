@@ -1,0 +1,30 @@
+# Per-client request limits. $binary_remote_addr is the real client after trust.conf in LB mode.
+# ponytail: per-IP keys; an office behind one NAT shares a bucket, so the defaults are generous.
+# $uri is decoded and slash-merged, and the match ignores case like the NestJS router.
+map $uri $waf_auth_path {
+    default 0;
+    "~*^/api/(?:auth/v1/client/(?:sign-in|sign-up|forget-password/)|(?:staff|member)/v1/admin/(?:sign-in|sign-up|account/forget-password/))" 1;
+}
+map $waf_auth_path $waf_auth_client {
+    1 $binary_remote_addr;
+    default "";
+}
+limit_req_zone $binary_remote_addr zone=waf_site:20m rate=${RATE_LIMIT_SITE};
+limit_req_zone $waf_auth_client zone=waf_auth:10m rate=${RATE_LIMIT_AUTH};
+limit_conn_zone $binary_remote_addr zone=waf_conn:10m;
+limit_req_status 429;
+limit_conn_status 429;
+limit_req_dry_run ${RATE_LIMIT_DRY_RUN};
+limit_conn_dry_run ${RATE_LIMIT_DRY_RUN};
+# Below error_log's warn level: nginx's own message would include the query string.
+limit_req_log_level info;
+limit_conn_log_level info;
+
+# One line per limited request (also in dry run) for the admin UI. Path only, no query string.
+map "$limit_req_status:$limit_conn_status" $waf_limited {
+    "~REJECTED" 1;
+    default 0;
+}
+log_format waf_limited escape=json '{"time":$msec,"ip":"$remote_addr","method":"$request_method","path":"$uri",'
+    '"auth":$waf_auth_path,"result":"$limit_req_status/$limit_conn_status"}';
+access_log ${LIMIT_LOG} waf_limited if=$waf_limited;

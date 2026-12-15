@@ -1,0 +1,4 @@
+# Honeytokens: one value per line, matched case-insensitively against JSON responses (rule 10130).
+# Use values that exist only on fake members planted in the DB, e.g. a unique email and phone per fake member.
+# Keep the real list outside Git and point HONEYTOKENS_FILE in .env at it; this placeholder never matches.
+waf-honeytoken-placeholder-3f9c1e7a5b

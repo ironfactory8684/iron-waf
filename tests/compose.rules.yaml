@@ -1,0 +1,5 @@
+# Test-only sentinel verifies the same rule mount point used in production.
+services:
+  waf:
+    volumes:
+      - ./tests/before-crs.conf:/opt/owasp-crs/rules/REQUEST-898-TEST.conf:ro
