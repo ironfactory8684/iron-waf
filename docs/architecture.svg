@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="744" viewBox="0 0 1120 744" role="img" aria-labelledby="title description">
+  <title id="title">iron-waf 요청 처리와 운영 구조</title>
+  <desc id="description">클라이언트 요청은 WAF를 거쳐 원본에 전달된다. 별도 관리 서버가 공유 임시 로그를 읽고 SQLite와 서버 파일에 저장한다. 선택한 경우에만 집계와 운영 규약을 모델로 전송하거나 닫힌 날짜의 압축 로그를 버킷으로 복사한다.</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",sans-serif;fill:#142a45}
+      .label{font-size:15px;letter-spacing:1px;font-weight:700;fill:#45617f}
+      .name{font-size:22px;font-weight:700}
+      .info{font-size:17px;fill:#435b76}
+      .small{font-size:15px;fill:#45617f}
+      .node{fill:#fff;stroke:#cbd8e6;stroke-width:1.5}
+      .extra{fill:#edfaf6;stroke:#92d3c2;stroke-width:1.5}
+      .edge{stroke:#2563cf;stroke-width:2.5;fill:none}
+      .opt{stroke:#08796e;stroke-width:2.5;stroke-dasharray:7 5;fill:none}
+      .green{fill:#08675c}
+    </style>
+  </defs>
+  <rect width="1120" height="744" rx="20" fill="#f4f7fb"/>
+  <path d="M42 29 59 23 76 29V44Q76 57 59 66Q42 57 42 44Z" fill="#235cc0"/>
+  <path d="m51 43 6 6 11-13" fill="none" stroke="white" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="91" y="54" font-size="28" font-weight="750">iron-waf</text>
+  <path d="M777 45h40" class="edge"/>
+  <text x="830" y="51" class="small">기본 흐름</text>
+  <path d="M936 45h40" class="opt"/>
+  <text x="989" y="51" class="small green">선택 기능</text>
+
+  <text x="40" y="106" class="label">01　웹 요청</text>
+  <rect x="40" y="126" width="248" height="104" rx="13" class="node"/>
+  <rect x="370" y="126" width="380" height="104" rx="13" fill="#194d9b"/>
+  <rect x="832" y="126" width="248" height="104" rx="13" class="node"/>
+  <g text-anchor="middle">
+    <text x="164" y="169" class="name">클라이언트</text>
+    <text x="164" y="201" class="info">직접 접속 또는 LB 경유</text>
+    <text x="560" y="169" class="name" style="fill:#fff">WAF · Nginx</text>
+    <text x="560" y="201" class="info" style="fill:#dfedff">ModSecurity · OWASP CRS · 속도 제한</text>
+    <text x="956" y="169" class="name">원본 서비스</text>
+    <text x="956" y="201" class="info">내부 웹 서버 · API</text>
+    <text x="791" y="164" class="small">통과</text>
+  </g>
+  <path d="M288 178H365" class="edge"/>
+  <path d="M750 178H827" class="edge"/>
+  <path d="M560 230V330" class="edge"/>
+  <text x="578" y="267" class="info">감사 · 속도 제한 로그</text>
+  <text x="578" y="292" class="small">공유 tmpfs · 64 MiB</text>
+
+  <text x="40" y="315" class="label">02　관리 및 분석</text>
+  <rect x="40" y="336" width="248" height="124" rx="13" class="node"/>
+  <rect x="370" y="336" width="380" height="124" rx="13" fill="#e4efff" stroke="#9dbfea" stroke-width="1.5"/>
+  <rect x="832" y="336" width="248" height="124" rx="13" class="extra"/>
+  <g text-anchor="middle">
+    <text x="164" y="377" class="name">운영자</text>
+    <text x="164" y="409" class="info">로컬 또는 SSH 터널</text>
+    <text x="164" y="434" class="small">127.0.0.1:18090</text>
+    <text x="560" y="377" class="name">관리 서버 · Python</text>
+    <text x="560" y="409" class="info">마스킹 · 대시보드 · 지도 · 알림</text>
+    <text x="560" y="434" class="info">스킬 · 하네스 · 예약 실행 · 결과 조회</text>
+    <text x="956" y="377" class="name green">선택한 모델</text>
+    <text x="956" y="409" class="info">클라우드 또는 Ollama</text>
+    <text x="956" y="434" class="small green">스킬별 집계와 운영 규약</text>
+  </g>
+  <path d="M288 398H365" class="edge"/>
+  <path d="M755 398H827" class="opt"/>
+  <path d="M452 460V498H164V562" class="edge" stroke-linejoin="round"/>
+  <path d="M560 460V562" class="edge"/>
+  <text x="578" y="517" class="small">마스킹한 이벤트</text>
+
+  <text x="40" y="548" class="label">03　로그 보관</text>
+  <rect x="40" y="568" width="248" height="126" rx="13" class="node"/>
+  <rect x="370" y="568" width="380" height="126" rx="13" class="node"/>
+  <rect x="832" y="568" width="248" height="126" rx="13" class="extra"/>
+  <g text-anchor="middle">
+    <text x="164" y="610" class="name">SQLite</text>
+    <text x="164" y="642" class="info">이벤트 · 설정 · 실행 기록</text>
+    <text x="164" y="668" class="small">admin-data 볼륨</text>
+    <text x="560" y="610" class="name">서버 장기 보관</text>
+    <text x="560" y="642" class="info">날짜별 NDJSON → 지난 날짜 gzip 압축</text>
+    <text x="560" y="668" class="small">admin-data 또는 호스트 디렉터리</text>
+    <text x="956" y="610" class="name green">오브젝트 스토리지</text>
+    <text x="956" y="642" class="info">AWS S3 · NCP · S3 호환</text>
+    <text x="956" y="668" class="small green">호스트 cron으로 매일 복사</text>
+  </g>
+  <path d="M750 631H827" class="opt"/>
+  <g fill="#2563cf">
+    <path d="M822 45l-12 -6v12Z M368 178l-12 -6v12Z M830 178l-12 -6v12Z M368 398l-12 -6v12Z"/>
+    <path d="M560 334l-6 -12h12Z M164 566l-6 -12h12Z M560 566l-6 -12h12Z"/>
+  </g>
+  <path fill="#08796e" d="M981 45l-12 -6v12Z M830 398l-12 -6v12Z M752 398l12 -6v12Z M830 631l-12 -6v12Z"/>
+</svg>

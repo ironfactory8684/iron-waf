@@ -4,12 +4,43 @@
 공식 OWASP 컨테이너의 **Nginx + ModSecurity + OWASP Core Rule Set(CRS)** 위에 커스텀 규칙, 속도 제한,
 관리 화면을 더했습니다. 엔진·규칙 소스는 복제하지 않고 공식 이미지를 digest로 고정해 사용합니다.
 
-```text
-사용자 → (LB) → WAF → 원본 웹 서버(Next.js 등) → API → DB
+[관리자 데모](#관리자-데모) · [운영 연결](#실제-연결) · [관리 화면](#관리-화면) · [로그 저장소](#로그-저장소) · [운영 에이전트](#운영-에이전트) · [설치 에이전트 지시문](agent.md)
+
+## 관리자 화면 둘러보기
+
+**대시보드에서 탐지 추이를 확인하고, 지도에서 국가를 선택해 해당 요청의 경로와 적중 규칙까지 확인하세요.** 왼쪽 메뉴에서 알림 발생·복구 이력, 정책과 허용 IP, 운영 보고서로 이동할 수 있습니다. 별도 모델 없이도 관리 화면과 CSV 보고서를 사용할 수 있습니다.
+
+![대시보드와 출발 국가 지도 · 합성 데이터 예시](docs/images/dashboard.png)
+
+[관리 화면 사용 가이드](docs/admin.md) · [모바일 화면](docs/images/mobile.png) · [규칙 점검과 보고서 작성](docs/operations-agent.md) · [분석 스킬과 하네스 설정](docs/operations-agent.md#스킬과-하네스)
+
+## 시스템 구조
+
+![웹 요청과 관리자, 로컬 로그, 클라우드 보관 및 에이전트의 데이터 흐름](docs/architecture.svg)
+
+1. **요청 처리** — 클라이언트가 WAF에 직접 연결하거나 TLS 종료 로드밸런서(LB)를 거칩니다. 원본 서버의 수신 경로는 WAF로 제한합니다. WAF와 별도로 애플리케이션의 인증·인가와 보안 패치가 필요합니다.
+2. **관리 및 분석** — `compose.admin.yaml`을 추가하면 감사·속도 제한 로그가 64 MiB 공유 메모리로 들어갑니다. 관리 서버가 약 2초마다 읽어 마스킹합니다. 웹 요청 처리는 관리자, 모델 응답, 원격 업로드를 기다리지 않습니다. 수집이 오래 중단돼 임시 공간이 차면 새 로그가 누락될 수 있습니다.
+3. **로그 보관** — 화면 조회에는 SQLite, 장기 보관에는 날짜별 압축 파일을 사용합니다. 서버에만 저장하는 것이 기본입니다. 클라우드 업로드와 LLM 사용은 각각 독립적으로 선택합니다.
+
+## 관리자 데모
+
+Docker, Docker Compose v2.24.4 이상과 Python 3.10 이상이 필요합니다. 터미널에서 관리자 비밀번호를 두 번 입력합니다. 설치 도구가 기존 설정을 덮어쓰지 않으며 데모용 `.env.demo`에 비밀번호 해시를 저장합니다.
+
+```sh
+git clone https://github.com/ironfactory8684/iron-waf.git
+cd iron-waf
+bash scripts/setup.sh demo alice
+docker compose --env-file .env.demo config --quiet
+docker compose --env-file .env.demo up -d --wait
+curl -fsS http://127.0.0.1:18080/healthz
+curl -fsS http://127.0.0.1:18090/livez
 ```
 
-모든 외부 요청을 WAF로 모으고, 원본 서버는 WAF에서만 접근하도록 네트워크를 제한하는 구성을 전제로 합니다.
-WAF는 인증/인가 검사나 애플리케이션 패치를 대신하지 않습니다.
+[관리 화면](http://127.0.0.1:18090)에 `alice`로 로그인하세요. [가짜 원본 서버를 거치는 페이지](http://localhost:18080/)에 접속한 뒤 **대시보드**에서 수집 상태를 확인합니다. 정상 요청은 탐지 목록에 나타나지 않을 수 있습니다. 종료할 때는 `docker compose --env-file .env.demo down`을 사용합니다. 데모와 운영은 별도 Compose 프로젝트입니다.
+
+코딩 에이전트로 설치하려면 클론한 폴더에서 다음과 같이 요청하세요. 설치를 안내하는 [agent.md](agent.md)와 관리 화면의 **운영 에이전트**는 별개입니다.
+
+> agent.md를 읽고 로컬 관리자 데모를 설치해 줘. 비밀번호는 내가 터미널에 입력할게. 두 서비스의 상태와 접속 주소를 확인해 줘.
 
 ## 기능
 
@@ -27,13 +58,15 @@ WAF는 인증/인가 검사나 애플리케이션 패치를 대신하지 않습�
   - 10130–10132 허니토큰(가짜 회원 정보)이 JSON 응답에 나오면 기록(차단하지 않음)
   - 10190 로그 파이프라인 카나리
 - 오탐 예외(`rules/before-crs.conf`): 리치 텍스트 에디터 필드, AI 채팅 메시지, Next.js 동적 라우트 청크
-- 관리 화면: 탐지·차단 현황, 보고서(일별 추이·공격 유형·국가·CSV), 웹훅 알림, 기한부 허용 IP, 접속 기록
+- 관리 화면: 탐지·차단 대시보드, 출발 국가 지도, 보고서(일별 추이·공격 유형·국가·CSV), 웹훅 알림, 상시·기한부 허용 IP, 접속 기록
+- 서버 파일 보관과 AWS S3·네이버 클라우드·S3 호환 버킷으로의 선택적 동기화
+- 운영 에이전트로 규칙 점검과 보고서 작성, 작업별 스킬과 모델, 공통 규약, 일간·주간 일정 설정
 - 업데이트·보안 공지 확인(`scripts/check_updates.py`), 지연 집계(`scripts/latency_report.py`)
 - 가짜 원본 서버와 실제 WAF로 도는 통합 테스트
 
-## 로컬 데모
+## WAF 단독 데모
 
-Docker와 Docker Compose v2.24 이상이 필요합니다. 테스트에는 Python 3.10 이상과 OpenSSL이 필요합니다.
+관리 화면 없이 빠르게 실행할 때 사용합니다. 관리자 데모와 포트가 겹치므로 하나만 실행하세요. 테스트에는 Python 3.10 이상과 OpenSSL이 필요합니다.
 
 ```sh
 sh scripts/demo.sh up -d --wait
@@ -53,18 +86,23 @@ sh scripts/demo.sh down
 ## 테스트
 
 ```sh
+python3 -m unittest discover -s tests -p 'test_*.py'             # 외부 통신 없이 에이전트·저장소 검증
 python3 tests/integration.py                                       # 매번 별도 Compose 프로젝트와 임시 포트 사용
 python3 tests/benign_requests.py http://127.0.0.1:18080 localhost  # 정상 요청 오탐 확인, 차단 있으면 종료 코드 1
 python3 tests/bypass_probes.py 18080                               # 차단 모드 WAF에 알려진 우회 기법 시도
 ```
 
-결과는 `.test-output/`(Git 제외)에 남습니다. 테스트는 합성 데이터만 사용합니다.
+통합 테스트 결과는 `.test-output/`(Git 제외)에 남습니다. 테스트는 합성 데이터만 사용합니다.
 
 ## 실제 연결
 
 ```sh
-cp .env.example .env && chmod 600 .env   # 관리자 해시·웹훅 주소·저장소 키가 들어갑니다
+# 신규 설치 시 아래 둘 중 하나만 실행한 뒤 .env를 편집하세요.
+bash scripts/setup.sh tls alice    # WAF에서 TLS 종료
+bash scripts/setup.sh lb alice     # TLS 종료 LB 뒤에 배치
 ```
+
+스크립트는 권한 600의 `.env`에 선택한 Compose 파일 목록과 관리자 해시를 넣습니다. 관리 화면을 사용하지 않는 경우에는 `(umask 077 && cp -n .env.example .env)`로 시작하고 `COMPOSE_FILE`에 `compose.yaml:compose.tls.yaml` 또는 `compose.yaml:compose.lb.yaml`을 지정합니다. 기존 설치에서는 현재 파일을 유지하고 필요한 항목만 추가하세요. 아래 실행 명령은 `.env`의 `COMPOSE_FILE`을 사용합니다.
 
 관리자·로그인 경로는 서비스마다 다릅니다. `rules/custom.conf`의 10110·10131·10132와 `nginx/limits.conf.template`의 경로를
 실제 경로에 맞게 고치세요. 맞지 않으면 관리자 IP 제한과 로그인 속도 제한이 **적용되지 않습니다**.
@@ -84,7 +122,8 @@ MODSEC_RULE_ENGINE=DetectionOnly
 제한합니다. 공개 DNS를 WAF로 바꾼 뒤 같은 DNS를 `BACKEND`에 쓰면 요청이 순환합니다.
 
 ```sh
-docker compose -f compose.yaml -f compose.tls.yaml up -d --wait
+docker compose config --quiet
+docker compose up -d --wait
 ```
 
 ### TLS 종료 LB 뒤
@@ -99,7 +138,8 @@ LB_CIDR_2=10.0.3.0/24
 ```
 
 ```sh
-docker compose -f compose.yaml -f compose.lb.yaml up -d --wait
+docker compose config --quiet
+docker compose up -d --wait
 ```
 
 `compose.tls.yaml`과 함께 쓰지 않습니다. 전달 헤더는 `LB_CIDR_*`에서 온 것만 신뢰합니다.
@@ -113,16 +153,40 @@ docker compose -f compose.yaml -f compose.lb.yaml up -d --wait
 
 ## 관리 화면
 
-서버 루프백에만 열리므로 SSH 터널로 접속합니다. 표준 라이브러리만 사용합니다.
+`compose.admin.yaml`을 포함해야 합니다. 위 설치 도구를 사용했다면 `.env`의 `COMPOSE_FILE`에 이미 포함됩니다. 기존 설치에서는 `python3 admin/app.py hash alice`로 사용자마다 해시를 만들고 `ADMIN_USERS`에 쉼표로 연결하세요. 직접 TLS 구성에서는 `COMPOSE_FILE=compose.yaml:compose.tls.yaml:compose.admin.yaml`, LB 구성에서는 `COMPOSE_FILE=compose.yaml:compose.lb.yaml:compose.admin.yaml`을 사용합니다.
 
 ```sh
-python3 admin/app.py hash alice   # 사람마다 실행해 출력값을 .env의 ADMIN_USERS에 쉼표로 연결
-docker compose -f compose.yaml -f compose.lb.yaml -f compose.admin.yaml up -d --wait
-ssh -L 18090:127.0.0.1:18090 <서버>   # 이후 http://localhost:18090
+# 서버에서 설정 검증 및 실행
+docker compose config --quiet
+docker compose up -d --wait
+docker compose ps
+curl -fsS http://127.0.0.1:18090/livez
+
+# 작업 PC에서 원격 서버에 연결
+ssh -N -L 18090:127.0.0.1:18090 user@waf-server
 ```
 
-화면에서 바꿀 수 있는 것은 관리자 경로의 **기한부 허용 IP**뿐입니다. 화면은 목록만 저장하고, 호스트 cron이 WAF에 반영합니다
-(Docker 소켓 권한 불필요).
+브라우저에서 [http://127.0.0.1:18090](http://127.0.0.1:18090)을 엽니다. 기본 포트는 `ADMIN_PORT`로 조정합니다. 관리자 페이지는 서버 루프백에만 게시되며 원본 서비스의 `/admin`과 분리됩니다. 세션은 최대 8시간 동안 유지되고 관리 서버 재시작 시 종료됩니다.
+
+| 메뉴 | 주소 | 운영자가 할 수 있는 일 |
+|---|---|---|
+| 대시보드 | `/` | WAF·원본 응답과 수집 상태, 탐지·차단 추이와 상위 규칙을 확인합니다. |
+| 이벤트 기록 | `/events` | 기간·규칙·국가·IP·경로 등으로 필터링하고 요청별 적중 규칙과 마스킹된 내용을 확인합니다. |
+| 출발 국가 지도 | `/map` | 국가별 분포와 차단 비율을 보고, 국가를 선택해 개별 이벤트로 이동합니다. |
+| 보고서 | `/reports` | 최근 1·7·30일의 일별 추이, 공격 유형, 출발 국가, 속도 제한을 비교하고 탐지·속도 제한 CSV를 각각 받습니다. 모델 없이도 동작합니다. |
+| 운영 에이전트 | `/agent`, `/agent/harness` | 모델·스킬·규약·일정을 정하고 작업별 입력 자료를 미리 봅니다. 실행 기록에서 당시 설정과 결과를 확인합니다. |
+| 알림 | `/alerts` | 서비스 중단, 로그 수집 이상, 급증, 허니토큰, 임시 공간 부족과 복구·웹훅 전송 이력을 봅니다. |
+| 정책 | `/rules` | 동작 모드, 룰셋, 요청 크기, 로그 보존과 저장 대상 설정, 예외 규칙 및 적중 횟수를 확인합니다. 저장 대상 표시는 업로드 성공을 보장하지 않습니다. |
+| 허용 IP | `/admin-ips` | 원본 관리자 경로의 상시·기한부 허용 IP를 등록하거나 회수합니다. 일괄 가져오기, 최근 거부 기록, 실제 반영 상태와 변경 이력을 확인합니다. |
+| 접속 기록 | `/access` | 로그인·실패·잠금, 내보내기, IP 변경, 에이전트 설정 저장과 수동 실행 요청자를 확인합니다. 알림 및 접속 기록은 730일 보관합니다. |
+
+관리 화면은 Docker 소켓 없이 동작합니다. 허용 IP는 호스트의 `scripts/admin_ip.py`가 동기화해야 WAF에 반영됩니다. 기본적으로 `rules/admin-ips.txt`의 상시 목록과 관리 화면 항목을 합칩니다. 모드·규칙 파일은 서버에서 검토하고 재배포합니다.
+
+[관리 화면 사용 가이드](docs/admin.md)에서 대시보드의 숫자와 [국가별 지도](docs/images/map.png)를 읽는 방법, 이벤트 확인 순서를 살펴보세요. 국가 정보는 CSV를 로드한 뒤 수집하는 이벤트부터 기록합니다. 기존 설치에 지도와 스킬을 추가할 때는 최신 `compose.admin.yaml`과 함께 `docker compose up -d --no-deps --force-recreate --wait admin`으로 관리 서버를 재생성합니다. 기존 `admin-data` 볼륨을 유지하세요.
+
+### 호스트 예약 작업
+
+필요한 작업만 호스트의 crontab에 등록하세요. 예시는 설치 위치가 `/opt/waf`인 경우입니다. 호스트 시간대를 확인하고 cron에서도 Docker CLI가 실행되도록 설정합니다.
 
 ```cron
 * * * * * python3 /opt/waf/scripts/admin_ip.py >> /opt/waf/admin-ips.log 2>&1
@@ -130,9 +194,95 @@ ssh -L 18090:127.0.0.1:18090 <서버>   # 이후 http://localhost:18090
 30 4 * * * APP_DIR=/opt/waf bash /opt/waf/scripts/archive_sync.sh >> /opt/waf/archive-sync.log 2>&1
 ```
 
-- 국가 표시: `scripts/update_geoip.sh`가 DB-IP Lite 국가 CSV(CC BY 4.0)를 `geoip/`에 받습니다.
-- 알림: `ALERT_WEBHOOK_URL`(Slack·Discord·카카오워크 `{"text"}`, Teams Workflows는 Adaptive Card)로 WAF 중단·로그 수집 중단·공격 급증·허니토큰 유출을 보냅니다.
-- 장기 보관: 마스킹된 NDJSON을 날짜별로 보관하고, `ARCHIVE_S3_*`를 설정하면 S3 호환 저장소로 매일 올립니다.
+- 국가 표시에는 `scripts/update_geoip.sh`가 내려받는 DB-IP Lite 국가 CSV(CC BY 4.0)를 사용합니다.
+- 알림은 기본적으로 화면에만 기록됩니다. `ALERT_WEBHOOK_URL`을 지정하면 Slack·Discord·카카오워크에는 텍스트를, Teams Workflows에는 Adaptive Card를 보냅니다.
+- 세 번째 줄은 클라우드 보관에만 필요합니다. 에이전트 일정은 관리 서버가 실행합니다.
+
+## 로그 저장소
+
+`.env`의 `ARCHIVE_PROVIDER`로 **감사·속도 제한 이벤트의 장기 보관 위치**를 정합니다. 일반 Nginx 접근·오류 로그는 기존 Docker 로그 설정을 따릅니다. 마스킹 후에도 출발 IP, 경로 등 민감한 정보가 남을 수 있으므로 디렉터리와 버킷 접근을 제한하세요.
+
+| 값 | 서버 외 추가 보관 위치 | 필요한 설정 |
+|---|---|---|
+| `local` (기본) | 없음 | 버킷 값이 남아 있어도 업로드하지 않습니다. |
+| `aws` | AWS S3 | `ARCHIVE_S3_BUCKET`, 버킷 리전(서울은 `ap-northeast-2`). 엔드포인트는 비웁니다. |
+| `ncp` | 네이버 클라우드 Object Storage | 버킷과 키. 한국 기본값은 `kr-standard`, `https://kr.object.ncloudstorage.com`입니다. 다른 리전은 [NCP 표](https://api.ncloud-docs.com/docs/storage-objectstorage)에 따라 두 값을 함께 지정합니다. |
+| `s3` | 다른 S3 호환 저장소 | 버킷, 키, 리전, `ARCHIVE_S3_ENDPOINT`를 지정합니다. HTTPS를 권장합니다. |
+
+기존 `.env`에 `ARCHIVE_PROVIDER`가 없으면 이전과 같이 버킷이 비어 있을 때 서버에만 저장합니다. 버킷이 있으면 기존 엔드포인트를 사용하고, 엔드포인트가 비어 있으면 AWS를 사용합니다.
+
+### 서버 보관 및 용량
+
+- 조회용 SQLite는 `admin-data` 볼륨의 `/data/admin.db`에 있습니다. 기본 조회 범위는 최근 30일, 각 이벤트 테이블 최대 10만 건입니다(`ADMIN_RETENTION_DAYS`, `ADMIN_MAX_EVENTS`). 오래된 파일을 자동으로 다시 읽지는 않습니다.
+- 장기 보관은 같은 볼륨의 `/data/archive/events-YYYY-MM-DD.ndjson`에 기록합니다. 날짜는 KST 기준이며 지난 날짜는 매시간 정리 시 `.gz`로 압축합니다. 기본 365일, 하루 200 MiB 상한입니다. 상한 초과로 빠진 건수는 **정책**에서 확인합니다. `ADMIN_ARCHIVE_DAYS=0`이면 새 파일 생성과 압축·정리가 중지됩니다.
+- 호스트 디렉터리에 직접 기록하려면 Linux에서 `sudo install -d -m 0750 -o 101 -g 101 /srv/iron-waf/archive`로 전용 폴더를 준비합니다. `.env`에 `ARCHIVE_LOCAL_DIR=/srv/iron-waf/archive`를 넣고 기존 `COMPOSE_FILE` 끝에 `:compose.archive.yaml`을 추가합니다. 아래 재생성 명령을 사용하세요. 마운트 전 볼륨에 있던 파일은 자동 이관되지 않습니다. 전환 전에 별도로 백업하세요.
+
+```sh
+docker compose config --quiet
+docker compose up -d --no-deps --force-recreate --wait admin
+docker compose exec -T admin python -c 'import os; print(os.listdir("/data/archive")[-5:])'
+```
+
+### 클라우드 동기화
+
+AWS 서울 리전 예시입니다. `.env`에서 같은 이름의 기존 값을 수정합니다. 저장소 설정은 한 줄에 하나씩, 줄 끝 주석 없이 작성합니다.
+
+```dotenv
+ARCHIVE_PROVIDER=aws
+ARCHIVE_S3_BUCKET=your-private-bucket
+ARCHIVE_S3_REGION=ap-northeast-2
+ARCHIVE_S3_PREFIX=waf/
+ADMIN_ARCHIVE_DAYS=30
+```
+
+`S3_ACCESS_KEY`와 `S3_SECRET_KEY`는 호스트의 `.env`에만 지정합니다. 임시 키라면 `S3_SESSION_TOKEN`도 넣습니다. AWS CLI 컨테이너에서 EC2 역할을 사용할 수 있는 경우 키를 모두 비울 수 있습니다. 동기화하려면 버킷 목록 조회와 해당 접두사의 객체 쓰기 권한이 필요합니다. 키는 관리 화면에 전달되지 않습니다.
+
+```sh
+APP_DIR="$PWD" bash scripts/archive_sync.sh --dry-run
+APP_DIR="$PWD" bash scripts/archive_sync.sh
+```
+
+[aws s3 sync](https://docs.aws.amazon.com/cli/latest/reference/s3/sync.html)가 지난 날짜의 `events-*.ndjson.gz`만 복사합니다. 첫날에는 전송할 파일이 없을 수 있습니다. `--dry-run`은 전송 대상만 확인하므로 실제 쓰기 권한은 첫 업로드와 버킷에서 확인하세요. 원격 삭제는 수행하지 않습니다. 버킷 보존 기간은 수명 주기로 관리하고, 서버 보존 기간 내에 동기화 오류를 해결하세요.
+
+## 운영 에이전트
+
+**규칙 점검**은 검토할 규칙과 근거를 정리하고 **운영 보고서**는 주요 수치와 다음 확인 사항을 요약합니다. [운영 에이전트 사용 가이드](docs/operations-agent.md)에 작업별 결과 예시, 예약 방법과 실패 시 확인 사항을 정리했습니다.
+
+### 스킬과 하네스
+
+**운영 에이전트 → 스킬과 하네스**에서 두 작업에 적용할 공통 운영 규약과 작업별 지침을 작성합니다. 기본 스킬을 그대로 쓰거나 [여섯 가지 분석 스킬](docs/operations-agent.md#스킬과-하네스) 중 작업에 필요한 항목을 선택하세요.
+
+![공통 규약, 작업별 분석 스킬과 지침 설정 예시](docs/images/harness.png)
+
+- **규칙 점검**은 규칙 구조, 예외 범위, 주요 규칙, 속도 제한 분석을 기본으로 사용합니다.
+- **운영 보고서**는 탐지 추이, 주요 규칙, 속도 제한 분석을 기본으로 사용합니다. 알림 이력 분석은 두 작업에서 각각 추가할 수 있습니다.
+- **미리보기**에서 모델에 보낼 지시문과 집계 JSON을 확인합니다. 이때 모델을 호출하거나 설정을 저장하지 않습니다.
+- **스킬과 하네스 저장**을 누르면 다음에 등록되는 수동·예약 작업부터 적용됩니다. 실행 기록에 당시 버전, 스킬, 지시문과 입력 자료가 남습니다.
+
+### 공급자와 모델 연결
+
+기본값은 **모델 미연결·예약 없음**입니다. 사용할 공급자에 한해 `.env`에 아래 설정을 추가하세요. 데모에서는 `.env.demo`를 사용합니다. 허용 모델은 계정에서 사용할 수 있거나 로컬에 설치된 정확한 모델 ID를 쉼표로 구분합니다.
+
+| 공급자 | 인증 또는 주소 | 허용 모델 목록 |
+|---|---|---|
+| [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create) | `AGENT_OPENAI_API_KEY` | `AGENT_OPENAI_MODELS` |
+| [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create) | `AGENT_ANTHROPIC_API_KEY` | `AGENT_ANTHROPIC_MODELS` |
+| [Google Gemini](https://ai.google.dev/api/generate-content) | `AGENT_GEMINI_API_KEY` | `AGENT_GEMINI_MODELS` |
+| [Ollama](https://docs.ollama.com/api/chat) | `AGENT_OLLAMA_URL` | `AGENT_OLLAMA_MODELS` |
+
+예를 들어 호스트의 Ollama에 `qwen3:8b`가 설치되어 있고 관리 컨테이너에서 접근할 수 있다면 다음과 같이 지정합니다. 주소에 `/api/chat`을 붙이지 않습니다. 호스트 루프백에만 바인딩된 서비스는 Docker 네트워크에서 닿지 않을 수 있습니다. 모델 서버는 신뢰하는 내부망에 두세요.
+
+```dotenv
+AGENT_OLLAMA_URL=http://host.docker.internal:11434
+AGENT_OLLAMA_MODELS=qwen3:8b
+```
+
+1. 운영 환경에서는 `docker compose up -d --no-deps --force-recreate --wait admin`으로 관리 서버만 재생성합니다. 데모에서는 `docker compose` 뒤에 `--env-file .env.demo`를 붙입니다. 다시 로그인해 **운영 에이전트**를 엽니다.
+2. **규칙 점검**에 최근 7일, 매주 월요일 08시를 지정하고 **설정 저장**을 누릅니다. **운영 보고서**는 별도 모델과 최근 1일, 매일 09시 등으로 설정할 수 있습니다. 시간은 KST입니다. 1·7·30일은 실행 시점부터 거슬러 집계하며 실제 범위는 SQLite 보존 한도에 따릅니다.
+3. **저장 후 지금 실행**은 선택한 설정을 저장하고 한 번 실행합니다. 외부 모델 사용료가 발생할 수 있습니다. 실행 기록을 새로고침한 뒤 작업명을 눌러 결과와 **모델 입력 자료 보기**를 확인하세요. 완료된 결과는 텍스트 파일로 내려받을 수 있습니다. 예약을 중지하려면 **수동 실행만**으로 바꾸고 저장합니다.
+4. 일정과 최근 100건의 실행 결과는 SQLite에 남습니다. 관리 서버 한 인스턴스에서 순차 실행합니다. 중단 중 놓친 일정은 재시작 후 작업별로 한 번만 처리합니다. 실행 도중 중단된 호출은 실패로 표시하고 중복 비용을 막기 위해 자동 재호출하지 않습니다.
+
+**모델에 전달되는 범위**는 기간과 동작 모드, 탐지·차단 수, 고유 IP 개수, 선택한 스킬이 준비한 집계·규칙 요약, 그리고 입력한 하네스 문구입니다. 서버 집계에서 로그·규칙 원문, IP 주소, 요청 경로와 허용 목록은 제외합니다. **규약과 지침은 모델에 전달되므로 민감한 정보나 키를 넣지 마세요.** 스킬을 해제하면 해당 자료 수집과 지시문이 함께 빠집니다. 모델은 규칙이나 허용 IP를 변경할 수 없습니다.
 
 ## 허니토큰
 
@@ -149,6 +299,11 @@ DB에 가짜 회원을 심고 그 이메일·전화번호를 한 줄에 하나�
 | `compose.tls.yaml` | 인증서 연결, HTTPS 전환 |
 | `compose.lb.yaml` | TLS 종료 LB 뒤 구성, 사설 HTTP 포트만 공개 |
 | `compose.admin.yaml` | 관리 화면, 감사 로그 공유 |
+| `compose.archive.yaml` | 선택한 호스트 폴더를 장기 보관 경로로 연결 |
+| `scripts/archive_sync.sh` | 지난 날짜 압축 파일을 지정된 버킷으로 동기화 |
+| `scripts/setup.sh`, `agent.md` | 초기 설정 생성 도구와 설치 지시문 |
+| `admin/agent.py` | 하네스와 작업 지시문, 공급자 연동, 예약 실행과 이력 |
+| `admin/skills.py` | 작업별 분석 스킬과 선택한 자료의 읽기 전용 집계 |
 | `admin/app.py` | 관리 화면 서버(로그 수집, 마스킹, 로그인, 기한부 허용 IP, 알림) |
 | `nginx/` | 호스트 제한, 요청 전달, TLS·스트리밍·로그·속도 제한 |
 | `rules/before-crs.conf` | 재현·검토한 오탐에만 적용하는 좁은 예외 |
