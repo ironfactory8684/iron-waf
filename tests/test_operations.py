@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from admin import app
+from admin import app, skills
 
 
 class AgentTests(unittest.TestCase):
@@ -77,6 +77,47 @@ class AgentTests(unittest.TestCase):
         for name, x, y, path in app.WORLD.values():
             self.assertRegex(path, r"^[M0-9,Z ]*$")
             self.assertTrue(0 <= x <= 1000 and 0 <= y <= 405)
+
+    def test_each_skill_limits_instructions_and_evidence(self):
+        with app.connect() as db:
+            db.executemany("INSERT INTO events(id,ts,blocked) VALUES(?,?,?)",
+                           [(1, self.now - 86399, 1), (2, self.now - 43200, 0), (3, self.now, 1)])
+            db.execute("INSERT INTO hits VALUES(1,'1234','private-message')")
+            db.execute("INSERT INTO limited(ts,auth,result) VALUES(?,1,'REJECTED_DRY_RUN')", (self.now,))
+            db.executemany("INSERT INTO alerts(ts,kind,state,message) VALUES(?,?,?,'private-message')",
+                           [(self.now - 1, 'spike', '발생'), (self.now, 'spike', '복구'),
+                            (self.now, 'private-key', '발생'), (self.now, 'leak', 'private-state')])
+            base = {"period_kst", "engine", "detections", "blocked", "unique_clients"}
+            extra = {
+                "trend": {"daily", "first_half", "second_half"},
+                "hot_rules": {"top_rules"},
+                "alerts": {"alerts"},
+                "limits": {"rate_limit_events", "login_rate_limit_events", "dry_run_events", "login_dry_run_events"},
+                "integrity": {"local_custom", "local_exclusions", "duplicate_local_ids"},
+                "exceptions": {"local_custom", "local_exclusions"},
+            }
+            for key in skills.CATALOG:
+                task = "review" if key in skills.AVAILABLE["review"] else "report"
+                with self.subTest(key=key):
+                    evidence = skills.snapshot(db, task, 1, self.now, ROOT / "rules/before-crs.conf",
+                                              ROOT / "rules/custom.conf", [key])
+                    self.assertNotIn("private-", evidence)
+                    data = json.loads(evidence)
+                    self.assertEqual(set(data), base | extra[key])
+                    if key == "integrity":
+                        self.assertNotIn("target_count", evidence)
+                        self.assertNotIn("global_exclusion_count", evidence)
+                    if key == "exceptions":
+                        self.assertNotIn('"actions"', evidence)
+                        self.assertNotIn('"phase"', evidence)
+                        self.assertIn("941100", evidence)
+                    if key == "alerts":
+                        self.assertEqual(data["alerts"], {"spike": {"opened": 1, "recovered": 1, "last_state": "복구"}})
+                    if key == "limits":
+                        self.assertEqual(data["login_dry_run_events"], 1)
+                    if key == "trend":
+                        self.assertEqual(data["first_half"], {"detections": 1, "blocked": 1})
+                        self.assertEqual(data["second_half"], {"detections": 2, "blocked": 1})
 
 
 class ArchiveTests(unittest.TestCase):
