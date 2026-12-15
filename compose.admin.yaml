@@ -56,6 +56,7 @@ services:
       REQUEST_BODY_NOFILES_LIMIT: "${REQUEST_BODY_NOFILES_LIMIT:-1048576}"
     volumes:
       - ./admin/app.py:/app/app.py:ro
+      - ./admin/world.json:/app/world.json:ro
       - ./rules/before-crs.conf:/app/before-crs.conf:ro
       # The admin IP list the WAF has loaded, to show which temporary entries are applied yet.
       - ./rules/admin-ips.txt:/app/admin-ips.txt:ro

@@ -141,6 +141,9 @@ def family(rule):
 
 
 GEO = {}
+# Generated once from public domain geometry. No map requests leave the admin page.
+with open(os.path.join(os.path.dirname(__file__), "world.json"), encoding="utf-8") as world_file:
+    WORLD = json.load(world_file)
 
 
 def load_geo(path):
@@ -181,7 +184,7 @@ def country(ip):
 
 
 def country_label(code):
-    name = COUNTRY_NAMES.get(code)
+    name = COUNTRY_NAMES.get(code) or (WORLD[code][0] if code in WORLD else "")
     return f"{name} ({code})" if name and code not in ("", "-") else (name or code)
 
 
@@ -566,20 +569,31 @@ def choice(query, key, allowed, default):
 
 
 STYLE = """
-:root{color-scheme:light dark;--on-accent:#fff;--bg:#f6f7f8;--panel:#fff;--text:#1b1f24;--muted:#616b76;--line:#e1e4e8;--accent:#0b63ce;--accent-bg:#e8f0fc;
+:root{color-scheme:light dark;--on-accent:#fff;--bg:#f3f6fa;--panel:#fff;--text:#15253d;--muted:#50627a;--line:#dfe6ef;--accent:#1d5ec9;--accent-bg:#e8f0fc;
 --danger:#b42318;--danger-bg:#fdeceb;--warn:#8a5a00;--warn-bg:#fdf3dc;--ok:#18794e;--ok-bg:#e6f4ec}
 @media (prefers-color-scheme:dark){:root{--on-accent:#0f1720;--bg:#121417;--panel:#1b1e23;--text:#e7e9ec;--muted:#9aa3ad;--line:#2d3238;--accent:#6aa9f4;--accent-bg:#17263b;
 --danger:#ff8f85;--danger-bg:#3a1d1a;--warn:#f0c264;--warn-bg:#352a12;--ok:#66d19e;--ok-bg:#15301f}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",sans-serif}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-.shell{display:grid;grid-template-columns:216px minmax(0,1fr);min-height:100vh}
-aside{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:18px;padding:20px 12px;background:var(--panel);border-right:1px solid var(--line)}
-aside .brand{font-size:15px;padding:0 10px}aside nav{display:grid;gap:2px}aside form{margin:0}
-aside nav a{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:6px;color:var(--text)}
-aside nav a:hover{background:var(--bg);text-decoration:none}aside nav a[aria-current]{background:var(--accent-bg);color:var(--accent);font-weight:600}
-aside .me{margin-top:auto;display:grid;gap:8px;padding:0 10px;overflow-wrap:anywhere}
-main{width:100%;max-width:1240px;margin:0 auto;padding:20px 24px 48px}
-h1{font-size:20px;margin:0 0 14px}h2{font-size:14px;margin:0 0 10px}
+.shell{display:grid;grid-template-columns:222px minmax(0,1fr);min-height:100vh}
+.sidebar{position:sticky;top:0;height:100vh;height:100dvh;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;
+  display:flex;flex-direction:column;background:#121f35;color:#eaf2ff;padding:22px 14px 14px}
+.sidebar .brand,.sidebar nav a,.sidebar .me button{display:flex;align-items:center;gap:12px;color:inherit;text-decoration:none}
+.sidebar .brand{padding:0 12px;font-size:20px;letter-spacing:-.6px;gap:10px}
+.brand svg{width:32px;height:32px;color:#76baff;stroke-width:2}
+.nav-group{margin:25px 14px 7px;color:#91a6c5;font-size:11px;font-weight:600;letter-spacing:.08em}
+.sidebar nav a,.sidebar .me button{padding:11px 14px;border-radius:8px;font-size:14px;font-weight:500;color:#cedbf0;position:relative}
+.sidebar nav a+a{margin-top:3px}
+.sidebar a:hover,.sidebar .me button:hover{background:#223652;color:white}
+.sidebar nav a[aria-current]{background:#2464d6;color:white;font-weight:650}
+.sidebar :focus-visible{outline:2px solid #9fcfff;outline-offset:-2px}
+.sidebar .alert-count{margin-left:auto;padding:1px 7px;border-radius:1em;font-size:11px;background:#bc3e4b;color:white}
+.sidebar .me{margin-top:auto;padding-top:24px;overflow-wrap:anywhere}
+.sidebar .me .wide{display:block;border-top:1px solid #32425b;padding:14px 14px 4px;color:#a9bcd5;font-size:13px}
+.sidebar .me button{background:transparent;width:100%;border:0}
+.compact{display:none}
+main{min-width:0;width:100%;max-width:1480px;margin:0 auto;padding:20px 24px 48px}
+h1{font-size:23px;letter-spacing:-.6px;margin:0 0 16px}h2{font-size:14px;margin:0 0 10px}
 .banner{padding:10px 14px;border-radius:6px;margin-bottom:16px;background:var(--warn-bg);color:var(--warn)}
 .banner.danger{background:var(--danger-bg);color:var(--danger)}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
@@ -611,24 +625,116 @@ dl{display:grid;grid-template-columns:140px 1fr;gap:6px 12px;margin:0}dt{color:v
 .login{max-width:340px;margin:12vh auto;padding:0 16px}.login form{display:grid;gap:12px}.error{color:var(--danger)}
 .more{display:flex;justify-content:flex-end;margin-top:10px;font-size:13px}
 .pager{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:12px}
-@media (max-width:800px){.shell{grid-template-columns:minmax(0,1fr)}aside{min-width:0;position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 16px;border-right:0;border-bottom:1px solid var(--line)}
-aside nav{display:flex;flex-wrap:wrap}aside .me{margin:0 0 0 auto;display:flex;align-items:center}main{padding-left:16px;padding-right:16px}}
+.section-heading,.checks,.scale{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px}
+.section-heading{justify-content:space-between;margin-bottom:10px;font-size:12px}
+.section-heading h2,.geo p{margin:0}
+.overview{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:12px}
+.overview>.chart,.geo{display:flex;flex-direction:column;margin-bottom:16px}
+.overview .chart svg{margin:auto 0}
+.checks{font-size:12px;color:var(--muted);gap:6px 18px;margin:0 0 15px}
+.checks span{display:flex;align-items:center;gap:6px}
+.checks span:before,.scale i{display:inline-block;content:"";width:8px;height:8px;border-radius:100%;background:#1eac80}
+.checks .warn:before{background:#e08d25}
+.world{display:block;width:100%;max-height:480px;fill:#d8e2ed;stroke:var(--panel);stroke-width:1.2}
+.world a{cursor:pointer;fill:currentColor}
+.world a:hover,.world a:focus{color:#ef8623;outline:none;stroke:#562c09;stroke-width:2}
+.world circle{stroke-width:2.5}
+.tone1{color:#8dc4fa}.tone2{color:#438eeb}.tone3{color:#225dd4}.tone4{color:#4425a8}
+.map-wrap{position:relative;margin:auto 0;background:var(--bg);border-radius:6px}
+.geo-note{position:absolute;inset:0;display:grid;place-items:center;padding:8px 12px;text-align:center;
+  background:color-mix(in srgb,var(--panel) 64%,transparent);font-size:12px;pointer-events:none}
+.scale{margin:10px 0 6px;font-size:11px;gap:4px 12px;color:var(--muted)}
+.scale i{border-radius:2px;background:currentColor;margin-right:5px}
+.geo small.muted{font-size:10px;margin-top:3px}
+@media (prefers-color-scheme:dark){.world{fill:#354358}.tone1{color:#497aa6}.tone2{color:#56a7fb}.tone3{color:#87cfff}.tone4{color:#c5abff}}
+@media (max-width:1150px){.overview{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:600px){.overview{gap:0}
+  .stats.dash{grid-template-columns:repeat(3,minmax(0,1fr))}.stats.dash .card{padding:8px}.stats.dash .stat b{font-size:17px}
+  .stats.dash .stat span{font-size:11px}.section-heading{gap:6px}}
+@media (max-width:960px){
+.shell{grid-template-columns:72px minmax(0,1fr)}
+.sidebar{padding:14px 6px 8px}
+.sidebar .wide,.sidebar .me .wide{display:none}
+.sidebar .compact{display:block}
+.sidebar .brand{justify-content:center;padding:0 0 8px}
+.sidebar nav a,.sidebar .me button{flex-direction:column;gap:3px;padding:8px 0;font-size:11px;letter-spacing:-.4px}
+.sidebar .alert-count{position:absolute;right:2px;top:0;line-height:1.3;padding:2px 5px}
+.sidebar .nav-group{border-top:1px solid #34445e;font-size:0;margin:9px 6px}
+.sidebar .me{padding-top:10px}
+main{padding:18px 16px 36px}}
+@media (max-width:600px){
+.shell{grid-template-columns:58px minmax(0,1fr)}
+.sidebar{padding:10px 4px}
+.sidebar .brand svg{width:26px;height:26px}
+.sidebar nav a,.sidebar .me button{font-size:10px;gap:2px;padding:7px 0}
+.sidebar nav a+a{margin-top:1px}
+main{padding:14px 10px 36px;overflow-wrap:anywhere}
+h1{font-size:19px}
+.card{padding:12px}
+.grid{grid-template-columns:minmax(0,1fr)}
+.stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.stat b{font-size:19px}
+form.filter>label{min-width:0;max-width:100%;flex:1 1 110px}
+form.filter input,form.filter select,textarea{min-width:0;max-width:100%}
+form.filter input,form.filter select{width:100%}
+dl{grid-template-columns:92px minmax(0,1fr)}
+.pager{font-size:12px;flex-wrap:wrap}
+}
+@media (max-width:600px){
+form.event-filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.event-filters>a{text-align:center;padding:7px}
+.chart text{font-size:18px}.chart text.secondary{display:none}
+.chart .legend{gap:8px}
+}
 """
 
 
-NAV = (("/", "현황"), ("/reports", "보고서"), ("/alerts", "알림"), ("/rules", "정책"), ("/admin-ips", "허용 IP"), ("/access", "접속 기록"))
+# href, accessible name, compact rail label, icon in a 24 x 24 view box
+NAV = (
+    ("모니터링", (
+        ("/", "대시보드", "현황", "M3 3H10V12H3Z M14 3H21V8H14Z M3 16H10V21H3Z M14 12H21V21H14Z"),
+        ("/events", "이벤트 기록", "이벤트", "M3 5H5M9 5H21M3 12H5M9 12H21M3 19H5M9 19H21"),
+        ("/map", "출발 국가 지도", "지도", "M21.5 12A9.5 9.5 0 1 1 2.5 12A9.5 9.5 0 1 1 21.5 12M2.5 12H21.5M12 2.5Q4 12 12 21.5Q20 12 12 2.5Z"),
+        ("/alerts", "알림", "알림", "M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3Z M10 20q2 3 4 0"),
+    )),
+    ("분석", (
+        ("/reports", "보고서", "보고서", "M4 3V21H21M9 16V11M14 16V5M19 16V8"),
+    )),
+    ("관리", (
+        ("/rules", "정책", "정책", "M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6ZM8 12L11 15L16 9"),
+        ("/admin-ips", "허용 IP", "허용 IP", "M13 8A4 4 0 1 1 5 8A4 4 0 1 1 13 8M2 21V19Q2 15 9 15Q13 15 14 17M15 11L18 14L22 9"),
+        ("/access", "접속 기록", "접속", "M3 5V10H8M3 10A9 9 0 1 1 4 17M12 7V12L16 14"),
+    )),
+)
+
+
+def icon(path):
+    return (f'<svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" '
+            f'stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>')
+
+
+def sidebar(title, user):
+    current = {"이벤트 상세": "이벤트 기록", "알림 기록": "알림",
+               "관리자 경로 차단 기록": "허용 IP", "허용 IP 변경 이력": "허용 IP"}.get(title, title)
+    items = []
+    for group, pages in NAV:
+        items.append(f'<div class="nav-group">{group}</div>')
+        for href, label, short, path in pages:
+            active = ' aria-current="page"' if label == current else ""
+            badge = f'<b class="alert-count">{len(ALERTS)}</b>' if ALERTS and href == "/alerts" else ""
+            items.append(f'<a href="{href}"{active} title="{label}" aria-label="{label}">{icon(path)}'
+                         f'<span class="wide">{label}</span><span class="compact">{short}</span>{badge}</a>')
+    logo = icon("M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6Z M8 9V13M12 7V17M16 9V13")
+    logout = icon("M10 4H4V20H10M9 12H21M17 8L21 12L17 16")
+    return (f'<aside class="sidebar"><a class="brand" href="/" aria-label="iron-waf 대시보드">{logo}<strong class="wide">iron-waf</strong></a>'
+            f'<nav aria-label="관리 메뉴">{"".join(items)}</nav>'
+            f'<div class="me"><span class="wide">{e(user)}</span><form method="post" action="/logout">'
+            f'<button title="{e(user)} 로그아웃">{logout}로그아웃</button></form></div></aside>')
 
 
 def page(title, body, user=""):
     if user:
-        current = {"이벤트 상세": "현황", "이벤트 기록": "현황", "알림 기록": "알림", "허용 IP 변경 이력": "허용 IP",
-                   "관리자 경로 차단 기록": "허용 IP"}.get(title, title)
-        badge = f'<span class="tag blocked">{len(ALERTS)}</span>' if ALERTS else ""
-        items = "".join(f'<a href="{href}"{" aria-current=page" if label == current else ""}>{label}{badge if href == "/alerts" else ""}</a>'
-                        for href, label in NAV)
-        body = (f'<div class="shell"><aside><strong class="brand">WAF 관리</strong><nav>{items}</nav>'
-                f'<div class="me"><span class="muted">{e(user)}</span><form method="post" action="/logout"><button>로그아웃</button></form></div>'
-                f'</aside>{body}</div>')
+        body = f'<div class="shell">{sidebar(title, user)}{body}</div>'
     return (f'<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{e(title)} · WAF</title><style>{STYLE}</style></head><body>{body}</body></html>')
 
@@ -654,7 +760,7 @@ def rank_table(title, label, rows, key, query, name=None):
     for r in rows:
         shown = e(name(r[0]) if name else r[0])
         cell = f'<a href="{e(link(**dict(query, **{key: r[0] or "?"})))}">{shown}</a>' if key else shown
-        sub = f'<div class="muted">{e(r[2])}</div>' if len(r.keys()) > 2 and r[2] else ""
+        sub = f'<div class="muted">{e(r[2])}</div>' if len(r) > 2 and r[2] else ""
         body += (f'<tr><td>{cell}{sub}</td><td class="num">{r[1]:,}</td></tr>'
                  f'<tr class="rb"><td colspan="2"><i style="width:{max(r[1] * 100 // peak, 1)}%"></i></td></tr>')
     empty = '<tr><td colspan="2" class="muted">기록 없음</td></tr>'
@@ -672,7 +778,7 @@ def trend_chart(title, labels, series, note=""):
     """Inline SVG line chart (the CSP allows no scripts). series: [(name, "s1"|"s2"|"s3", values)].
     Hovering a column shows its numbers through the SVG <title>; the first series is shaded."""
     count = len(labels)
-    width, height, left, right, top, bottom = 720, 220, 6, 48, 10, 24
+    width, height, left, right, top, bottom = 720, 220, 6, 72, 10, 26
     peak = nice_ceiling(max([max(values) for _, _, values in series] + [1]))
     span_x, span_y = width - left - right, height - top - bottom
 
@@ -683,14 +789,15 @@ def trend_chart(title, labels, series, note=""):
         return top + span_y * (1 - v / peak)
 
     out = []
-    for step in range(5):
-        value = peak * step // 4
+    for step in range(min(peak, 4) + 1):
+        value = peak * step // min(peak, 4)
         out.append(f'<line class="g" x1="{left}" x2="{width - right}" y1="{y(value):.1f}" y2="{y(value):.1f}"/>'
                    f'<text x="{width - right + 6}" y="{y(value) + 4:.1f}">{value:,}</text>')
     every = max(-(-count // 6), 1)
     for i in range(0, count, every):
         anchor = "start" if i == 0 else "middle"
-        out.append(f'<text x="{x(i):.1f}" y="{height - 6}" text-anchor="{anchor}">{e(labels[i])}</text>')
+        css = ' class="secondary"' if (i // every) % 2 else ""
+        out.append(f'<text{css} x="{x(i):.1f}" y="{height - 6}" text-anchor="{anchor}">{e(labels[i])}</text>')
     first = series[0][2]
     area = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(first))
     out.append(f'<polygon class="a1" points="{x(0):.1f},{y(0):.1f} {area} {x(count - 1):.1f},{y(0):.1f}"/>')
@@ -755,7 +862,7 @@ def filter_form(action, params):
                       for v, t in (("1", "1시간"), ("24", "24시간"), ("168", "7일"), ("720", "30일")))
     states = "".join(f'<option value="{v}"{" selected" if v == params["state"] else ""}>{t}</option>'
                      for v, t in (("", "전체"), ("blocked", "차단"), ("detected", "탐지")))
-    return (f'<form class="filter" method="get" action="{action}"><label>기간<select name="hours">{options}</select></label>'
+    return (f'<form class="filter event-filters" method="get" action="{action}"><label>기간<select name="hours">{options}</select></label>'
             f'<label>결과<select name="state">{states}</select></label>'
             f'<label>출발 IP<input name="ip" value="{e(params["ip"])}"></label><label>규칙 ID<input name="rule" value="{e(params["rule"])}"></label>'
             f'<label>경로(앞부분)<input name="path" value="{e(params["path"])}"></label>'
@@ -782,6 +889,71 @@ def more(href, label, total, shown=PREVIEW_ROWS):
     return f'<div class="more"><a href="{e(href)}">{e(label)} ({total:,}건) →</a></div>' if total > shown else ""
 
 
+def country_counts(db, clause, args):
+    return db.execute(f"SELECT e.country, COUNT(*) c, SUM(e.blocked) FROM events e WHERE {clause} "
+                      "GROUP BY e.country ORDER BY c DESC, e.country", args).fetchall()
+
+
+def country_map(rows, params, compact=False):
+    """Country-level aggregates only. Every link uses the same filters as its count."""
+    located = {r[0]: (r[1], r[2]) for r in rows if r[0] in WORLD and len(r[0]) == 2}
+    mapped = sum(count for count, _ in located.values())
+    unmapped = sum(r[1] for r in rows) - mapped
+    shapes, points = [], []
+    for code, (_, x, y, path) in WORLD.items():
+        if code not in located:
+            if path:
+                shapes.append(f'<path d="{path}"/>')
+            continue
+        count, blocked = located[code]
+        tone = min(len(str(count)), 4)
+        label = e(f"{country_label(code)} · 탐지 {count:,}건 · 차단 {blocked:,}건")
+        href = e(link("/events", **dict(params, country=code)))
+        anchor = f'<a href="{href}" class="tone{tone}" aria-label="{label}"><title>{label}</title>'
+        if path:
+            shapes.append(f'{anchor}<path d="{path}"/></a>')
+        # Small territories and countries remain clickable at dashboard scale.
+        points.append((count, f'{anchor}<circle cx="{x}" cy="{y}" r="{5 + tone * 1.6}"/></a>'))
+    dots = "".join(point for _, point in sorted(points, reverse=True))
+    legend = "".join(f'<span><i class="tone{idx}"></i>{label}</span>'
+                     for idx, label in enumerate(("1–9", "10–99", "100–999", "1,000건 이상"), 1))
+    action = f'<a href="{e(link("/map", **params))}">지도 크게 보기 →</a>' if compact else ""
+    hint = ""
+    if not GEO and not mapped:
+        hint = "국가 CSV가 없습니다. 설치 후 새로 수집한 요청부터 국가를 판별합니다."
+    elif not rows:
+        hint = "선택한 조건에 해당하는 탐지 기록이 없습니다."
+    elif not mapped:
+        hint = "선택한 기록에 지도에 표시할 수 있는 국가가 없습니다."
+    message = f'<p class="geo-note">{hint}</p>' if hint else ""
+    credit = f' · {e(GEOIP_ATTRIBUTION)}' if GEO else ""
+    return (f'<section class="card geo"><div class="section-heading"><h2>출발 국가 지도</h2>{action}</div>'
+            f'<div class="map-wrap"><svg class="world" viewBox="0 0 1000 405" role="group" aria-label="국가별 탐지 요청">'
+            f'<g fill-rule="evenodd">{"".join(shapes)}</g><g>{dots}</g></svg>{message}</div>'
+            f'<div class="scale">{legend}</div>'
+            f'<p class="muted">{len(located)}개 국가·지역 · 지도 표시 {mapped:,}건 · 미표시 {unmapped:,}건</p>'
+            f'<small class="muted">Natural Earth{credit}</small></section>')
+
+
+def map_page(query):
+    clause, args, params, _ = event_filter(query)
+    with connect() as db:
+        rows = country_counts(db, clause, args)
+    ranked = ""
+    for code, count, blocked in rows:
+        href = e(link("/events", **dict(params, country=code or "?")))
+        ranked += (f'<tr><td><a href="{href}">{e(country_label(code))}</a></td><td class="num">{count:,}</td>'
+                   f'<td class="num">{blocked:,}</td><td class="num">{blocked / count:.1%}</td></tr>')
+    return "출발 국가 지도", (
+        '<main><h1>출발 국가 지도</h1>'
+        '<p class="muted">국가나 표의 이름을 선택하면 같은 조건의 이벤트가 열립니다. 출발 IP 기준이며 실제 사용자의 위치와 다를 수 있습니다.</p>'
+        + filter_form("/map", params) + country_map(rows, params)
+        + '<section class="card"><h2>국가별 탐지와 차단</h2><table><thead><tr><th>국가·지역</th>'
+        '<th class="num">탐지</th><th class="num">차단</th><th class="num">차단률</th></tr></thead>'
+        f'<tbody>{ranked or "<tr><td colspan=4 class=muted>기록 없음</td></tr>"}</tbody></table>'
+        '<p class="muted">사설·내부망, 국가 미확인, 지도에 없는 지역은 표에만 집계합니다. 차단은 탐지 건수에 포함됩니다.</p></section></main>')
+
+
 def dashboard(query):
     clause, args, params, start = event_filter(query)
     hours = params["hours"]
@@ -793,36 +965,40 @@ def dashboard(query):
                            "GROUP BY h.rule ORDER BY c DESC LIMIT 8", args).fetchall()
         top_ips = db.execute(f"SELECT e.ip, COUNT(*) c FROM events e WHERE {clause} GROUP BY e.ip ORDER BY c DESC LIMIT 8", args).fetchall()
         paths = db.execute(f"SELECT e.path, COUNT(*) c FROM events e WHERE {clause} GROUP BY e.path ORDER BY c DESC LIMIT 8", args).fetchall()
-        places = db.execute(f"SELECT e.country, COUNT(*) c FROM events e WHERE {clause} GROUP BY e.country ORDER BY c DESC LIMIT 8", args).fetchall()
+        places = country_counts(db, clause, args)
         size = {"1": 300, "24": 3600, "168": 6 * 3600, "720": 86400}[hours]
+        steps = int(hours) * 3600 // size
         buckets = {r[0]: (r[1], r[2] or 0) for r in db.execute(
-            f"SELECT (e.ts - ?) / ? b, COUNT(*), SUM(e.blocked) FROM events e WHERE {clause} GROUP BY b", [start, size] + args)}
+            f"SELECT MIN((e.ts - ?) / ?, ?) b, COUNT(*), SUM(e.blocked) FROM events e WHERE {clause} GROUP BY b",
+            [start, size, steps - 1] + args)}
         events = db.execute(f"SELECT e.* FROM events e WHERE {clause} ORDER BY e.ts DESC, e.id DESC LIMIT ?",
                             args + [PREVIEW_ROWS]).fetchall()
         last, errors, canary = meta(db, "last_ingest"), meta(db, "parse_errors"), meta(db, "canary_seen")
     waf, service = probe("/healthz", SERVER), probe("/", SERVER)
     collect = "수집 중단" if now - last > 30 else "정상"
     checked = "정상" if now - canary <= 3 * ALERT_INTERVAL + 10 else "확인 안 됨"
-    steps = int(hours) * 3600 // size
     stamp = "%H:%M" if size < 86400 and hours != "168" else ("%m-%d %H시" if hours == "168" else "%m-%d")
     labels = [datetime.fromtimestamp(start + i * size, KST).strftime(stamp) for i in range(steps)]
     trend = trend_chart(f"탐지 추이 ({dict(zip(('1', '24', '168', '720'), ('5분', '1시간', '6시간', '1일')))[hours]} 단위, KST)", labels,
                         [("탐지", "s1", [buckets.get(i, (0, 0))[0] for i in range(steps)]),
                          ("차단", "s2", [buckets.get(i, (0, 0))[1] for i in range(steps)])])
+    checks = ((waf == 200, "WAF " + ("정상" if waf == 200 else "응답 없음")),
+              (service and service < 500, f"원본 응답 {service or '없음'}"),
+              (collect == "정상", "로그 수집 " + collect), (checked == "정상", "검사 경로 " + checked),
+              (not errors, f"파싱 오류 {errors:,}건"))
+    status = "".join(f'<span class="{"" if ok else "warn"}">{label}</span>' for ok, label in checks)
     body = (
-        f'<main><h1>현황</h1>{banners()}<div class="stats">'
+        f'<main><h1>대시보드</h1>{banners()}<div class="checks">{status}</div><div class="stats dash">'
         + card(f"{total:,}", "탐지 요청") + card(f"{blocked:,}", "차단 요청") + card(f"{ips:,}", "출발 IP")
-        + card("정상" if waf == 200 else "응답 없음", "WAF 프로세스")
-        + card(e(service) if service else "응답 없음", "WAF 경유 서비스 응답(/)")
-        + card(collect, f"로그 수집 · 파싱 오류 {errors:,}건") + card(checked, "검사·기록 경로") + '</div>'
-        + filter_form("/", params) + f'{trend}<div class="grid">'
+        + '</div>' + filter_form("/", params)
+        + f'<div class="overview">{trend}{country_map(places, params, compact=True)}</div><div class="grid">'
         + rank_table("많이 걸린 규칙", "규칙", rules, "rule", params)
         + rank_table("많이 요청한 IP", "IP", top_ips, "ip", params)
-        + rank_table("출발 국가", "국가", places, "country", params, country_label)
+        + rank_table("출발 국가", "국가", [r[:2] for r in places[:8]], "country", params, country_label)
         + rank_table("많이 걸린 경로", "경로", paths, "path", params)
         + '</div><section class="card"><h2>최근 이벤트</h2>' + event_table(events, params)
         + more(link("/events", **params), "이벤트 전체 보기", total) + '</section></main>')
-    return "현황", body
+    return "대시보드", body
 
 
 def events_page(query):
@@ -832,7 +1008,7 @@ def events_page(query):
         total = db.execute(f"SELECT COUNT(*) FROM events e WHERE {clause}", args).fetchone()[0]
         events = db.execute(f"SELECT e.* FROM events e WHERE {clause} ORDER BY e.ts DESC, e.id DESC LIMIT ? OFFSET ?",
                             args + [PAGE_SIZE, (number - 1) * PAGE_SIZE]).fetchall()
-    body = (f'<main><p><a href="{e(link(**params))}">← 현황</a></p><h1>이벤트 기록</h1>' + filter_form("/events", params)
+    body = (f'<main><p><a href="{e(link(**params))}">← 대시보드</a></p><h1>이벤트 기록</h1>' + filter_form("/events", params)
             + '<section class="card">' + event_table(events, params) + pager("/events", params, "page", number, total) + '</section></main>')
     return "이벤트 기록", body
 
@@ -986,7 +1162,7 @@ def event_page(event_id):
                    f'<div class="muted">{e(h["file"])}</div></td><td><code>{e(h["data"])}</code></td></tr>'
                    for h in json.loads(row["hits"]))
     state = f'<span class="tag {"blocked" if row["blocked"] else "detected"}">{"차단" if row["blocked"] else "탐지(통과)"}</span>'
-    body = (f'<main><p><a href="/">← 현황</a></p><h1>이벤트 상세</h1><section class="card" style="margin-bottom:12px"><dl>'
+    body = (f'<main><p><a href="/">← 대시보드</a></p><h1>이벤트 상세</h1><section class="card" style="margin-bottom:12px"><dl>'
             f'<dt>시각(KST)</dt><dd>{fmt_time(row["ts"], True)}</dd><dt>결과</dt><dd>{state} 응답 {e(row["status"])}</dd>'
             f'<dt>출발 IP</dt><dd>{e(row["ip"])} <span class="muted">{e(country_label(row["country"]))}</span></dd><dt>Host</dt><dd>{e(row["host"])}</dd>'
             f'<dt>요청</dt><dd>{e(row["method"])} {e(row["path"])}</dd><dt>공격 유형</dt><dd>{e(family(row["rule"]))}</dd>'
@@ -1240,6 +1416,7 @@ class Handler(BaseHTTPRequestHandler):
             record_access(user, "export", f"{'속도 제한' if kind == 'limited' else '탐지 기록'} {days}일")
             return self.send_body(200, data, "text/csv; charset=utf-8", filename=name)
         pages = {"/": lambda: dashboard(query), "/reports": lambda: reports(query), "/alerts": alerts_page,
+                 "/map": lambda: map_page(query),
                  "/access": lambda: access_page(query), "/rules": rules_page,
                  "/admin-ips": lambda: admin_ips_page(self.token(), prefill=query.get("ip", "")[:64]),
                  "/events": lambda: events_page(query), "/alerts/history": lambda: alerts_history_page(query),
@@ -1248,7 +1425,7 @@ class Handler(BaseHTTPRequestHandler):
         result = pages[url.path]() if url.path in pages else event_page(int(match.group(1))) if match else None
         if result:
             return self.send_html(200, page(*result, user=user))
-        self.send_html(404, page("없음", '<main><h1>찾을 수 없습니다.</h1><p><a href="/">현황으로</a></p></main>', user))
+        self.send_html(404, page("없음", '<main><h1>찾을 수 없습니다.</h1><p><a href="/">대시보드로</a></p></main>', user))
 
     do_HEAD = do_GET
 

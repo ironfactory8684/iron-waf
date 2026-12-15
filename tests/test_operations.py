@@ -17,6 +17,68 @@ sys.path.insert(0, str(ROOT))
 from admin import app
 
 
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.enter(patch.object(app, "DB_PATH", str(self.root / "admin.db")))
+        app.init_db()
+        self.now = int(datetime(2026, 12, 14, 8, 0, tzinfo=app.KST).timestamp())  # Monday
+
+    def enter(self, mock):
+        self.addCleanup(mock.stop)
+        return mock.start()
+
+    def test_sidebar_current_item_and_subpages(self):
+        for title, href in (("대시보드", "/"), ("이벤트 상세", "/events"),
+                            ("출발 국가 지도", "/map"), ("알림 기록", "/alerts"),
+                            ("허용 IP 변경 이력", "/admin-ips"), ("접속 기록", "/access")):
+            html = app.page(title, "<main></main>", "alice")
+            self.assertIn('<aside class="sidebar">', html)
+            self.assertEqual(html.count('aria-current="page"'), 1)
+            self.assertIn(f'href="{href}" aria-current="page"', html)
+            self.assertIn('class="compact"', html)
+            self.assertNotIn("<script", html)
+        self.assertNotIn("<aside", app.login_page())
+
+    def test_country_map_and_filters(self):
+        with app.connect() as db:
+            for idx, (country, blocked) in enumerate((("KR", 1), ("KR", 0), ("-", 1), ("", 0), ("ZZ", 1), ("SG", 1)), 1):
+                db.execute("INSERT INTO events(id,ts,country,blocked,ip,rule,path,message) VALUES(?,?,?,?,?,?,?,?)",
+                           (idx, self.now, country, blocked, f"192.0.2.{idx}", "10110", "/path", "test"))
+                db.execute("INSERT INTO hits VALUES(?,?,?)", (idx, "10110", "test"))
+        with patch.object(app, "GEO", {"demo": True}), patch.object(app, "probe", return_value=200), \
+                patch.object(time, "time", return_value=self.now):
+            overview = app.dashboard({})[1]
+            self.assertIn("탐지 6", overview)
+            self.assertIn("지도 표시 3건 · 미표시 3건", overview)
+            self.assertIn("대한민국 (KR) · 탐지 2건 · 차단 1건", overview)
+            self.assertIn("싱가포르 (SG)", overview)
+            self.assertIn('href="/map?hours=24"', overview)
+            filters = dict(hours="1", rule="10110", path="/path", state="blocked")
+            detailed = app.map_page(filters)[1]
+            self.assertIn("지도 표시 2건 · 미표시 2건", detailed)
+            self.assertIn("대한민국 (KR) · 탐지 1건 · 차단 1건", detailed)
+            self.assertIn("country=KR", detailed)
+            self.assertIn("state=blocked", detailed)
+            self.assertIn("country=ZZ", detailed)
+            self.assertNotIn("192.0.2.1", detailed)
+            self.assertNotIn("<script>", app.map_page({"path": "<script>"})[1])
+            self.assertIn('href="/events/1"', app.events_page(dict(filters, country="KR"))[1])
+            self.assertNotIn('href="/events/2"', app.events_page(dict(filters, country="KR"))[1])
+
+    def test_map_without_geo_is_explicit_and_offline(self):
+        with patch.object(app, "GEO", {}):
+            html = app.map_page({})[1]
+            self.assertIn("국가 CSV가 없습니다", html)
+            self.assertNotIn("https://", html)
+            self.assertNotIn("http://", html)
+        for name, x, y, path in app.WORLD.values():
+            self.assertRegex(path, r"^[M0-9,Z ]*$")
+            self.assertTrue(0 <= x <= 1000 and 0 <= y <= 405)
+
+
 class ArchiveTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

@@ -414,7 +414,7 @@ def admin_checks(base_env, output):
 
         status, headers, _ = ui("/")
         check(status == 303 and headers["Location"] == "/login", "Admin: dashboard requires login")
-        check(all(ui(p)[0] == 303 for p in ("/rules", "/events/1", "/reports", "/alerts", "/access", "/admin-ips", "/export.csv")),
+        check(all(ui(p)[0] == 303 for p in ("/rules", "/events/1", "/reports", "/map", "/alerts", "/access", "/admin-ips", "/export.csv")),
               "Admin: every page requires login")
         check(ui("/login", host="evil.invalid")[0] == 421, "Admin: unknown Host rejected")
         status, headers, _ = ui("/login", "POST", urlencode({"user": "alice", "password": "wrong"}))
@@ -453,13 +453,13 @@ def admin_checks(base_env, output):
         check("/search" in filtered and "&lt;img/src=x&gt;" not in filtered, "Admin: rule filter applied")
         check("' OR" not in ui("/?" + urlencode({"ip": "' OR 1=1--"}), cookie=cookie)[2].split("</form>")[1], "Admin: IP filter value treated as data")
         check("before-crs" in ui("/rules", cookie=cookie)[2], "Admin: exception rules shown")
-        check("alice" in data.split("<main")[0] and '<a href="/" aria-current=page>현황</a>' in data, "Admin: signed-in user and current menu in the sidebar")
+        check("alice" in data.split("<main")[0] and 'href="/" aria-current="page" title="대시보드"' in data and 'class="sidebar"' in data, "Admin: signed-in user and current menu in the sidebar")
         check("<svg" in data and "<title>" in data and "<script" not in data, "Admin: trend chart drawn as inline SVG without scripts")
         check(data.count('href="/events/') <= 10 and all(ui(p, cookie=cookie)[0] == 200 for p in (
             "/events", "/events?page=2&rule=942100", "/alerts/history", "/admin-ips/history", "/admin-ips/blocked")),
             "Admin: overview cards show at most 10 rows; their full lists open as paged pages")
         reported = ui("/reports?days=7", cookie=cookie)[2]
-        check(reported.count("<svg") == 1 and 'class="rank"' in reported, "Admin: report shows the daily chart and ranked bars")
+        check(reported.count('class="card chart"') == 1 and 'class="rank"' in reported, "Admin: report shows the daily chart and ranked bars")
 
         def allowed():
             return dc("exec", "-T", "admin", "python", "-B", "/app/app.py", "active-ips").split()
