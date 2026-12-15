@@ -529,6 +529,25 @@ printf '%s\\n' "$@"
         self.assertNotIn("mock-secret", result.stdout + result.stderr)
         return result.stdout
 
+    def test_installer_demo_is_private_and_never_overwrites(self):
+        (self.root / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/setup.sh", self.root / "scripts")
+        fake = self.root / "python3"
+        fake.write_text("#!/bin/sh\necho alice=scrypt:dummy:dummy\n")
+        fake.chmod(0o700)
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}")
+        cmd = ["bash", "scripts/setup.sh", "demo", "alice"]
+        subprocess.run(cmd, cwd=self.root, env=env, check=True, capture_output=True)
+        path = self.root / ".env.demo"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertIn("BIND_ADDRESS=127.0.0.1", path.read_text())
+        self.assertIn("COMPOSE_PROJECT_NAME=iron-waf-preview", path.read_text())
+        self.assertIn("ADMIN_USERS=alice=scrypt:", path.read_text())
+        self.assertFalse((self.root / ".env").exists())
+        path.write_text("keep")
+        self.assertNotEqual(subprocess.run(cmd, cwd=self.root, env=env, capture_output=True).returncode, 0)
+        self.assertEqual(path.read_text(), "keep")
+
     def test_local_compression_and_expiry(self):
         with patch.multiple(app, ARCHIVE_DIR=str(self.root), ARCHIVE_DAYS=7):
             now = int(time.time())
