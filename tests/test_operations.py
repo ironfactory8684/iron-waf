@@ -2,6 +2,7 @@
 import gzip
 import http.client
 import io
+import itertools
 import json
 import os
 import re
@@ -134,6 +135,17 @@ class AgentTests(unittest.TestCase):
             self.assertFalse(self.query("SELECT * FROM agent_runs"))
             self.assertEqual(self.query("SELECT * FROM agent_jobs"), before)
 
+    def harness_form(self, **updates):
+        form = dict(common="사실과 추정 구분", review_note="중복 ID 우선", report_note="세 줄 요약",
+                    skill_review_integrity="1", skill_report_trend="1", revision="0", action="save")
+        return dict(form, **updates)
+
+    def change_harness(self, **updates):
+        config = agent.parse_harness(self.harness_form(**updates))
+        with app.connect() as db:
+            agent.save_harness(db, config, "alice", self.now)
+        return config
+
     def test_each_skill_limits_instructions_and_evidence(self):
         with app.connect() as db:
             db.executemany("INSERT INTO events(id,ts,blocked) VALUES(?,?,?)",
@@ -179,6 +191,132 @@ class AgentTests(unittest.TestCase):
                     if key == "trend":
                         self.assertEqual(data["first_half"], {"detections": 1, "blocked": 1})
                         self.assertEqual(data["second_half"], {"detections": 2, "blocked": 1})
+
+    def test_all_skill_combinations_match_preview_and_run_history(self):
+        with patch.multiple(app, RULES_FILE=ROOT / "rules/before-crs.conf", CUSTOM_FILE=ROOT / "rules/custom.conf"), \
+                patch.object(time, "time", return_value=self.now), \
+                patch.object(agent, "post_json", return_value={"done": True, "message": {"content": "ok"}}) as send:
+            for task, keys in agent.skills.AVAILABLE.items():
+                for count in range(1, len(keys) + 1):
+                    for selected in itertools.combinations(keys, count):
+                        with self.subTest(task=task, selected=selected):
+                            with app.connect() as db:
+                                config = agent.harness(db)
+                                config[task]["skills"] = list(selected)
+                                agent.save_harness(db, config, "alice", self.now)
+                                agent.enqueue(db, dict(self.form, task=task), "alice", self.now)
+                                run_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                            preview = app.agent_preview({"task": task, "days": "7"})[1]
+                            send.reset_mock()
+                            self.assertTrue(self.run_worker())
+                            send.assert_called_once()
+                            detail = app.agent_run_page(run_id)[1]
+                            for message in send.call_args.args[2]["messages"]:
+                                self.assertIn(app.e(message["content"]), preview)
+                                self.assertIn(app.e(message["content"]), detail)
+
+    def test_harness_revision_queue_and_scheduled_run(self):
+        self.change_harness()
+        self.save(action="run", frequency="manual")
+        self.save(task="report", days="1", frequency="daily")
+        self.change_harness(common="수치 먼저", revision="1", skill_report_alerts="1")
+        app.init_db()
+        with patch.object(time, "time", return_value=self.now + 86400), \
+                patch.object(agent, "post_json", return_value={"done": True, "message": {"content": "done"}}) as send:
+            self.assertTrue(self.run_worker())
+            self.assertTrue(self.run_worker())
+            self.assertFalse(self.run_worker())
+            manual, scheduled = [c.args[2]["messages"] for c in send.call_args_list]
+        self.assertIn("사실과 추정 구분", manual[0]["content"])
+        self.assertIn("중복 ID 우선", manual[0]["content"])
+        self.assertNotIn("세 줄 요약", manual[0]["content"])
+        self.assertNotIn("수치 먼저", manual[0]["content"])
+        self.assertNotIn("top_rules", manual[1]["content"])
+        self.assertIn("수치 먼저", scheduled[0]["content"])
+        self.assertIn("세 줄 요약", scheduled[0]["content"])
+        self.assertNotIn("중복 ID 우선", scheduled[0]["content"])
+        self.assertEqual(json.loads(scheduled[1]["content"])["alerts"], {})
+        for i, messages in enumerate((manual, scheduled), 1):
+            html = app.agent_run_page(i)[1]
+            self.assertIn(f"하네스 v{i}", html)
+            for m in messages:
+                self.assertIn(app.e(m["content"]), html)
+        with self.assertRaisesRegex(ValueError, "먼저 저장"):
+            self.change_harness()
+        with self.assertRaisesRegex(ValueError, "변경되었습니다"):
+            self.save(revision="1")
+        for row in self.query("SELECT detail FROM access_log"):
+            self.assertNotIn("수치 먼저", row[0])
+            self.assertNotIn("사실과 추정", row[0])
+
+    def test_legacy_run_migration_preserves_history(self):
+        with app.connect() as db:
+            db.execute("DROP TABLE agent_runs")
+            db.execute("CREATE TABLE agent_runs(id INTEGER PRIMARY KEY,task TEXT,target TEXT,days INTEGER,"
+                       "requested_by TEXT,created INTEGER,state TEXT,evidence TEXT DEFAULT '',result TEXT DEFAULT '')")
+            db.executemany("INSERT INTO agent_runs(task,target,days,created,state,result) VALUES('report','ollama:local',1,?,?,?)",
+                           [(self.now, 'done', '기존 결과'), (self.now, 'queued', '')])
+        app.init_db()
+        self.change_harness()
+        app.init_db()
+        self.assertIn("기존 결과", app.agent_run_page(1)[1])
+        self.assertNotIn("사실과 추정 구분", app.agent_run_page(1)[1])
+        with patch.object(agent, "generate", return_value="ok") as generate:
+            self.assertTrue(self.run_worker())
+            self.assertNotIn("사실과 추정 구분", generate.call_args.args[3])
+        self.assertIn("하네스 v0", app.agent_run_page(2)[1])
+
+    def test_harness_http_preview_save_and_reject_bad_input(self):
+        path = "/agent/harness"
+        session = "test-token"
+        self.enter(patch.object(app, "SESSIONS", {session: (time.time() + 3600, "alice")}))
+        cookie = "waf_admin=" + session
+        self.assertEqual(request(path)[0], 303)
+        self.assertEqual(request(path, self.harness_form())[0], 303)
+        self.assertEqual(request(path, self.harness_form(), cookie)[0], 403)
+        html = request(path, cookie=cookie)[1]
+        self.assertIn('href="/agent" aria-current="page"', html)
+        self.assertIn('name="skill_review_integrity" value="1" checked', html)
+        self.assertIn('name="skill_report_alerts" value="1">', html)
+        csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', html)[1]
+        form = self.harness_form(csrf=csrf, common="첫 문장\r\n</textarea><script>alert()</script>", report_note="")
+        for bad in ({"skill_report_integrity": "1"}, {"skill_review_fake": "1"}, {"skill_report_trend": "bad"},
+                    {"common": "x" * 1501}, {"review_note": "가" * 501}, {"report_note": "a\x00b"},
+                    {"common": "alice@example.com"}, {"review_note": "192.0.2.1"},
+                    {"common": "AGENT_OPENAI_API_KEY=not-real"}, {"revision": "-1"}, {"action": "run"}):
+            self.assertEqual(request(path, dict(form, **bad), cookie)[0], 400, bad)
+        for missing in ("skill_review_integrity", "skill_report_trend", "common"):
+            incomplete = {k: v for k, v in form.items() if k != missing}
+            self.assertEqual(request(path, incomplete, cookie)[0], 400)
+        with patch.dict(os.environ, {}, clear=True), patch.object(agent, "post_json") as send, \
+                patch.object(agent.skills, "rule_summary") as read_rules:
+            code, draft = request(path, dict(form, action="preview_report"), cookie)
+            self.assertEqual(code, 200)
+            self.assertIn("저장 전 미리보기", draft)
+            self.assertIn("&lt;script&gt;", draft)
+            self.assertNotIn("<script>", draft)
+            self.assertIn("first_half", draft)
+            self.assertNotIn("top_rules", draft)
+            read_rules.assert_not_called()
+            self.assertFalse(self.query("SELECT * FROM agent_harness"))
+            self.assertFalse(self.query("SELECT * FROM access_log"))
+            self.assertFalse(self.query("SELECT * FROM agent_runs"))
+            self.assertEqual(request(path, form, cookie)[0], 303)
+            self.assertEqual(request(path, form, cookie)[0], 400)
+            self.assertEqual(len(self.query("SELECT * FROM access_log")), 1)
+            self.assertIn("스킬과 하네스 변경", request("/access", cookie=cookie)[1])
+            self.assertNotIn("첫 문장", request("/access", cookie=cookie)[1])
+            self.assertNotIn("첫 문장", request(path + "?defaults=1", cookie=cookie)[1])
+            preview = request("/agent/preview?task=report", cookie=cookie)[1]
+            self.assertIn("첫 문장\n&lt;", preview)
+            self.assertNotIn("top_rules", preview)
+            self.assertNotIn("속도 제한", preview)
+            send.assert_not_called()
+        code, review = request(path, dict(form, action="preview_review", revision="1"), cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("local_custom", review)
+        self.assertNotIn("first_half", review)
+        self.assertNotIn("global_exclusion_count", review)
 
     def test_next_kst(self):
         self.assertIsNone(agent.next_run("manual", 0, "00:00", self.now))

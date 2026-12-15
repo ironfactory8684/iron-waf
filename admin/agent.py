@@ -39,6 +39,8 @@ INSTRUCTIONS = {
     "report": "핵심 수치, 관측한 변화, 다음 확인 사항 세 항목으로 운영 보고서를 작성한다. "
               "다음 확인 사항은 우선순위순으로 최대 세 개 제시한다.",
 }
+COMMON_LIMIT = 1500
+NOTE_LIMIT = 500
 
 
 def default_harness(revision=0):
@@ -47,7 +49,52 @@ def default_harness(revision=0):
 
 
 def harness(db):
-    return default_harness()
+    row = db.execute("SELECT revision,config FROM agent_harness WHERE id=1").fetchone()
+    return dict(json.loads(row["config"]), revision=row["revision"]) if row else default_harness()
+
+
+def parse_harness(form):
+    def read_text(key, limit):
+        if key not in form:
+            raise ValueError("하네스 입력란을 확인하세요. 화면을 새로고침한 뒤 다시 저장하세요.")
+        value = form[key].replace("\r\n", "\n").strip()
+        if len(value) > limit or re.search(r"[\x00-\x08\x0b-\x1f\x7f\ufffd]", value):
+            raise ValueError(f"공통 규약은 {COMMON_LIMIT:,}자, 작업 지침은 각각 {NOTE_LIMIT}자 이내로 입력하세요. 제어 문자는 사용할 수 없습니다.")
+        return value
+
+    if not re.fullmatch(r"[0-9]{1,18}", form.get("revision", "")):
+        raise ValueError("설정 버전을 확인할 수 없습니다. 새로고침하세요.")
+    config = default_harness(int(form["revision"]))
+    config["common"] = read_text("common", COMMON_LIMIT)
+    allowed = {f"skill_{task}_{key}" for task in TASKS for key in skills.AVAILABLE[task]}
+    if any(k.startswith("skill_") and (k not in allowed or v != "1") for k, v in form.items()):
+        raise ValueError("지원하지 않는 스킬입니다.")
+    for task in TASKS:
+        selected = [key for key in skills.AVAILABLE[task] if f"skill_{task}_{key}" in form]
+        config[task] = {"skills": selected, "note": read_text(task + "_note", NOTE_LIMIT)}
+    return config
+
+
+def validate_harness(config):
+    for task in TASKS:
+        if not config[task]["skills"]:
+            raise ValueError(f"{TASKS[task]}에 스킬을 하나 이상 선택하세요.")
+        skills.validate(task, config[task]["skills"])
+
+
+def save_harness(db, config, user, now):
+    validate_harness(config)
+    db.execute("BEGIN IMMEDIATE")
+    if config["revision"] != harness(db)["revision"]:
+        raise ValueError("다른 관리자가 먼저 저장했습니다. 최신 설정을 불러와 다시 확인하세요.")
+    revision = config["revision"] + 1
+    data = {k: config[k] for k in ("common", *TASKS)}
+    db.execute("INSERT OR REPLACE INTO agent_harness(id,revision,config) VALUES(1,?,?)",
+               (revision, json.dumps(data, ensure_ascii=False)))
+    # Keep free text out of the long-lived access log.
+    detail = " · ".join(f"{TASKS[t]} {len(config[t]['skills'])}개" for t in TASKS)
+    db.execute("INSERT INTO access_log(ts,user,action,detail) VALUES(?,?,'agent_harness',?)",
+               (now, user, f"v{revision} · {detail}"))
 
 
 def build_plan(config, task):
@@ -148,6 +195,8 @@ def generate(target, task, evidence, instructions=None):
 
 def init_db(db):
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS agent_harness (
+            id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, config TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agent_jobs (
             task TEXT PRIMARY KEY, target TEXT, days INTEGER, frequency TEXT, weekday INTEGER,
             clock TEXT, next_run INTEGER);
@@ -203,6 +252,8 @@ def configure(db, form, user, now):
     days, weekday = int(form["days"]), int(form["weekday"])
     due = next_run(frequency, weekday, clock, now)
     db.execute("BEGIN IMMEDIATE")
+    if "revision" in form and form["revision"] != str(harness(db)["revision"]):
+        raise ValueError("스킬과 하네스가 변경되었습니다. 적용 설정을 확인한 뒤 다시 시도하세요.")
     if db.execute("SELECT 1 FROM agent_runs WHERE task=? AND state IN ('queued','running')", (task,)).fetchone():
         raise ValueError("이미 대기 중이거나 실행 중입니다. 완료 후 다시 시도하세요.")
     db.execute("UPDATE agent_jobs SET target=?,days=?,frequency=?,weekday=?,clock=?,next_run=? WHERE task=?",

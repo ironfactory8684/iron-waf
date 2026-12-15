@@ -87,7 +87,9 @@ PII = [
     (re.compile(r"\b(?:bearer|basic)\s+[\w.~+/=-]+", re.I), "[토큰]"),
 ]
 WITHIN = re.compile(r"found within ([A-Z_]+(?::[^\s:]+)?):")
-
+HARNESS_SENSITIVE = re.compile(
+    r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)|(?:sk-[\w-]{16,}|AIza[\w-]{30,}|AKIA[A-Z0-9]{16})"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?i:(?:api[_-]?key|password|secret[_-]?key)\s*[:=]\s*\S+)")
 
 # First matching prefix wins; local rules before the CRS families.
 FAMILIES = [("10110", "관리자 경로 접근"), ("10100", "스캐너 탐색"), ("1012", "위험 파일 업로드"), ("1013", "개인정보 유출 의심"), ("10", "커스텀 규칙"), ("911", "허용되지 않은 메서드"),
@@ -102,6 +104,7 @@ ALERT_TITLES = {"waf_down": "WAF 중단", "service_down": "서비스 응답 이�
                 "spike": "공격 급증", "leak": "개인정보 유출 의심", "limit_spike": "속도 제한 급증", "audit_full": "로그 공간 부족"}
 ACTIONS = {"login": "로그인", "login_failed": "로그인 실패", "locked": "로그인 잠금", "logout": "로그아웃", "export": "내보내기",
            "agent_save": "에이전트 설정", "agent_run": "에이전트 수동 실행",
+           "agent_harness": "스킬과 하네스 변경",
            "ip_add": "허용 IP 추가", "ip_remove": "허용 IP 회수", "ip_import": "허용 IP 가져오기"}
 IP_ACTIONS = ("ip_add", "ip_remove", "ip_import")
 
@@ -701,8 +704,28 @@ dl{grid-template-columns:92px minmax(0,1fr)}
 .period [aria-current]{background:var(--accent-bg);border-color:var(--accent);color:var(--accent)}
 .evidence{margin-bottom:12px}
 .evidence p{margin:12px 0 0}
+.agent-tabs{display:flex;gap:20px;margin:0 0 16px;border-bottom:1px solid var(--line)}
+.agent-tabs a{padding:0 2px 10px;color:var(--muted);font-weight:550}
+.agent-tabs [aria-current]{border-bottom:2px solid var(--accent);color:var(--accent)}
 .skill-badges{display:flex;flex-wrap:wrap;gap:5px;margin:8px 0 12px}
 .skill-badges span{background:var(--accent-bg);color:var(--accent);padding:3px 8px;border-radius:5px;font-size:12px}
+.harness h2,.harness legend{font-size:16px;font-weight:650}
+.harness p{margin:6px 0 10px}
+.harness .privacy{font-size:13px;color:var(--warn);margin:9px 0 5px}
+.harness .targets{font-size:12px;overflow-wrap:anywhere}
+.harness textarea{width:100%;min-width:0;resize:vertical;font-size:14px;line-height:1.55}
+.harness textarea::placeholder{color:var(--muted)}
+.harness .jobs{margin:14px 0}
+.skill-task{display:flex;flex-direction:column;gap:12px}
+.skill-task fieldset{padding:0;border:0;margin:0;min-width:0;flex:1}
+.skill-task legend{padding:0;margin-bottom:8px}
+.skill-task .skill{display:flex;align-items:center;gap:10px;cursor:pointer;padding:7px 8px;border-radius:6px;border:1px solid var(--line)}
+.skill+.skill{margin-top:5px}
+.skill:has(:checked){background:var(--accent-bg);border-color:transparent}
+.skill input{accent-color:var(--accent);height:17px;width:17px;min-height:0;flex-shrink:0;margin:0 2px;padding:0}
+.skill strong{display:block;color:var(--text);font-size:14px}
+.harness #preview{margin-top:20px;scroll-margin-top:12px}
+@media(max-width:600px){.agent-tabs,.harness a.button{font-size:12px}.harness .job-actions{width:100%}}
 .job h2{font-size:17px}
 .job .summary{font-size:14px;line-height:1.65;margin:0 0 12px}
 .job .goal{background:var(--bg);padding:12px;border-radius:6px;font-size:13px;line-height:1.7;margin-bottom:16px}
@@ -746,7 +769,7 @@ def icon(path):
 
 def sidebar(title, user):
     current = {"이벤트 상세": "이벤트 기록", "알림 기록": "알림",
-               "실행 결과": "운영 에이전트", "작업 미리보기": "운영 에이전트",
+               "실행 결과": "운영 에이전트", "작업 미리보기": "운영 에이전트", "스킬과 하네스": "운영 에이전트",
                "관리자 경로 차단 기록": "허용 IP", "허용 IP 변경 이력": "허용 IP"}.get(title, title)
     items = []
     for group, pages in NAV:
@@ -1204,6 +1227,13 @@ def event_page(event_id):
     return "이벤트 상세", body
 
 
+def agent_tabs(active):
+    links = "".join(
+        f'<a href="{url}"{" aria-current=true" if url == active else ""}>{label}</a>'
+        for url, label in (("/agent", "작업 및 실행 기록"), ("/agent/harness", "스킬과 하네스")))
+    return f'<nav class="agent-tabs" aria-label="운영 에이전트">{links}</nav>'
+
+
 def skill_badges(selected):
     return '<div class="skill-badges">' + "".join(
         f'<span>{e(agent.skills.CATALOG[key].name if key in agent.skills.CATALOG else key)}</span>'
@@ -1214,6 +1244,72 @@ def instruction_details(plan, evidence, *, draft=False):
     return (f'<details class="card evidence"{" open" if draft else ""}><summary>모델에 전달할 작업 지시문</summary>'
             f'<pre>{e(plan["instructions"])}</pre></details>'
             f'<details class="card evidence"><summary>모델 입력 자료 전체 보기 (JSON)</summary><pre>{e(evidence)}</pre></details>')
+
+
+def harness_task(task, current):
+    items = ""
+    for key in agent.skills.AVAILABLE[task]:
+        skill = agent.skills.CATALOG[key]
+        checked = " checked" if key in current["skills"] else ""
+        items += (f'<label class="skill"><input type="checkbox" name="skill_{task}_{key}" value="1"{checked}>'
+                  f'<span><strong>{skill.name}</strong><span>{skill.description}</span></span></label>')
+    example = ("예시) 중복 ID와 전역 예외를 먼저 제시하고, 항목마다 확인할 화면을 적어 주세요." if task == "review"
+               else "예시) 운영팀이 바로 읽을 수 있도록 세 줄로 요약한 뒤 확인 순서를 알려 주세요.")
+    return (f'<section class="card skill-task"><fieldset><legend>{agent.TASKS[task]} 스킬</legend>{items}</fieldset>'
+            f'<label>작업 지침 · 선택, 최대 {agent.NOTE_LIMIT}자<textarea name="{task}_note" rows="2" '
+            f'maxlength="{agent.NOTE_LIMIT}" placeholder="{example}">{e(current["note"])}</textarea></label></section>')
+
+
+def harness_page(session, query, *, draft=None, preview=None, error=""):
+    with connect() as db:
+        db.execute("BEGIN")
+        saved = agent.harness(db)
+        jobs = db.execute("SELECT task,days,target,frequency FROM agent_jobs ORDER BY task DESC").fetchall()
+        if preview:
+            days = next(job["days"] for job in jobs if job["task"] == preview)
+            plan = agent.build_plan(draft, preview)
+            evidence = agent.snapshot(db, preview, days, int(time.time()), RULES_FILE, CUSTOM_FILE, plan["skills"])
+    config = draft or saved
+    note = ""
+    if error:
+        note = f'<div class="banner danger" role="alert">{e(error)} <a href="/agent/harness">최신 설정 불러오기</a></div>'
+    elif preview:
+        note = '<div class="banner" role="status">저장 전 미리보기입니다. 모델 호출과 설정 변경은 없습니다.</div>'
+    elif query.get("defaults") == "1":
+        config = agent.default_harness(saved["revision"])
+        note = '<div class="banner">기본 스킬을 선택하고 입력란을 비웠습니다. 저장해야 적용됩니다.</div>'
+    elif query.get("saved") == "1":
+        note = '<div class="banner ok" role="status">스킬과 하네스를 저장했습니다. 다음에 대기열에 등록되는 작업부터 적용됩니다.</div>'
+    cards = "".join(harness_task(t, config[t]) for t in agent.TASKS)
+    targets = " · ".join(f'{agent.TASKS[j["task"]]} / {e(j["target"] or "모델 미선택")} ({agent.FREQUENCIES[j["frequency"]]})'
+                         for j in jobs)
+    buttons = "".join(f'<button name="action" value="preview_{task}" formaction="/agent/harness#preview">{title} 미리보기</button>'
+                      for task, title in agent.TASKS.items())
+    output = ""
+    if preview:
+        output = (f'<section id="preview"><h2>{agent.TASKS[preview]} · 최근 {days}일 · 저장 전 미리보기</h2>'
+                  '<p>아래는 미리보기 버튼을 누른 시점의 내용입니다. 수정 후에는 미리보기를 다시 눌러 주세요.</p>'
+                  f'{skill_badges(plan["skills"])}{instruction_details(plan, evidence, draft=True)}'
+                  '<a href="#edit">입력란으로 돌아가기</a></section>')
+    return "스킬과 하네스", (
+        f'<main class="harness"><h1>운영 에이전트</h1>{agent_tabs("/agent/harness")}{note}'
+        f'<form id="edit" method="post" action="/agent/harness"><input type="hidden" name="csrf" value="{csrf_token(session)}">'
+        f'<input type="hidden" name="revision" value="{config["revision"]}">'
+        '<section class="card"><div class="section-heading"><h2>하네스 · 공통 운영 규약</h2>'
+        f'<span class="muted">{"기본 설정" if not config["revision"] else "설정 v" + str(config["revision"])}</span></div>'
+        '<p>두 작업에 공통으로 적용할 판단 기준과 보고 방식을 정합니다. 스킬은 작업마다 하나 이상 선택하세요.</p>'
+        f'<label>공통 규약 · 선택, 최대 {agent.COMMON_LIMIT:,}자<textarea name="common" rows="3" maxlength="{agent.COMMON_LIMIT}" '
+        'placeholder="예시) 서비스 장애와 정상 요청 차단 가능성을 우선 검토하세요. 관측한 사실과 추가 확인이 필요한 사항을 구분하세요.">'
+        f'{e(config["common"])}</textarea></label>'
+        '<p class="privacy">입력한 내용은 실행 시 선택한 모델에 그대로 전달되고 실행 기록에 남습니다. 키, IP 주소, 개인정보, 원문 로그를 넣지 마세요.</p>'
+        f'<div class="muted targets">{targets}</div></section>'
+        f'<div class="grid jobs">{cards}</div>'
+        '<div class="section-heading"><div class="job-actions">' + buttons + '</div>'
+        '<div class="job-actions"><a class="button" href="/agent/harness?defaults=1">기본값 불러오기</a>'
+        '<button class="primary" name="action" value="save">스킬과 하네스 저장</button></div></div>'
+        '<p class="muted">미리보기는 저장된 집계 기간을 사용하며 모델을 호출하지 않습니다. 저장하면 기존 예약에도 적용됩니다. '
+        '대기·실행 중인 작업은 기존 설정을 유지합니다. 에이전트는 규칙이나 허용 IP를 수정할 수 없습니다.</p></form>'
+        f'{output}</main>')
 
 
 def agent_preview(query):
@@ -1275,8 +1371,8 @@ def agent_preview(query):
         f'<main><p><a href="/agent">← 운영 에이전트</a></p><h1>{agent.TASKS[task]} · 입력 미리보기</h1>'
         '<p class="muted">현재 자료를 서버에서만 집계합니다. 모델을 호출하거나 예약 설정을 변경하지 않습니다. 실제 실행 시 다시 집계합니다.</p>'
         f'<div class="period">{controls}</div><div class="stats">{stats}</div>'
-        f'<section class="card evidence"><div class="section-heading"><h2>적용 스킬</h2>'
-        f'</div>{skill_badges(plan["skills"])}{"".join(notes)}</section>'
+        f'<section class="card evidence"><div class="section-heading"><h2>적용 스킬 · 하네스 v{plan["revision"]}</h2>'
+        f'<a href="/agent/harness">설정 변경 →</a></div>{skill_badges(plan["skills"])}{"".join(notes)}</section>'
         f'{sections}{instruction_details(plan, evidence)}</main>')
 
 
@@ -1311,6 +1407,7 @@ def agent_form(job, choices, csrf, config):
         f'<div class="goal"><b>결과물</b>{output}<div class="muted">추천 일정 · {example}</div></div>'
         f'<form method="post" action="/agent"><input type="hidden" name="csrf" value="{csrf}">'
         f'<input type="hidden" name="task" value="{task}">'
+        f'<input type="hidden" name="revision" value="{config["revision"]}">'
         + select("target", "공급자 · 모델", options)
         + '<div class="fields">' + select("days", "집계 기간", {d: f"최근 {d}일" for d in (1, 7, 30)})
         + select("frequency", "실행 주기", agent.FREQUENCIES)
@@ -1350,8 +1447,9 @@ def agent_page(session, query, error=""):
                     f'<td>{e(row["target"])}</td><td>{e(issuer)}</td>'
                     f'<td><span class="tag {style}">{agent.STATES[row["state"]]}</span></td></tr>')
     return "운영 에이전트", (
-        f'<main><h1>운영 에이전트</h1>{note}'
-        '<p class="muted">실행 시 집계와 규칙 요약을 모델에 전송합니다. 비용이 발생할 수 있습니다. '
+        f'<main><h1>운영 에이전트</h1>{agent_tabs("/agent")}{note}'
+        f'<p><a href="/agent/harness">하네스 v{config["revision"]}</a> · 작업별 스킬과 규약을 확인한 뒤 실행 일정을 정하세요.</p>'
+        '<p class="muted">실행 시 집계와 선택한 스킬의 분석 자료, 입력한 규약을 모델에 전송합니다. 비용이 발생할 수 있습니다. '
         '원문 로그는 전송하지 않으며 정책은 자동 변경되지 않습니다.</p>'
         f'<div class="grid jobs">{forms}</div><section class="card"><h2>실행 기록 '
         f'<span class="muted">· 최근 {agent.HISTORY}건</span></h2><div class="scroll"><table>'
@@ -1372,7 +1470,7 @@ def agent_run_page(run_id):
                 if row["state"] == "done" else "")
     if row["plan"]:
         plan = json.loads(row["plan"])
-        data = (f'<h2>실행 당시 설정</h2>{skill_badges(plan["skills"])}'
+        data = (f'<h2>실행 당시 설정 · 하네스 v{plan["revision"]}</h2>{skill_badges(plan["skills"])}'
                 f'<details class="card evidence"><summary>실행 지시문 보기</summary><pre>{e(plan["instructions"])}</pre></details>')
     else:
         data = '<p class="muted">이전 버전의 기록에는 실행 지시문이 없습니다.</p>'
@@ -1640,6 +1738,7 @@ class Handler(BaseHTTPRequestHandler):
         pages = {"/": lambda: dashboard(query), "/reports": lambda: reports(query), "/alerts": alerts_page,
                  "/map": lambda: map_page(query), "/agent/preview": lambda: agent_preview(query),
                  "/agent": lambda: agent_page(self.token(), query),
+                 "/agent/harness": lambda: harness_page(self.token(), query),
                  "/access": lambda: access_page(query), "/rules": rules_page,
                  "/admin-ips": lambda: admin_ips_page(self.token(), prefill=query.get("ip", "")[:64]),
                  "/events": lambda: events_page(query), "/alerts/history": lambda: alerts_history_page(query),
@@ -1665,7 +1764,7 @@ class Handler(BaseHTTPRequestHandler):
             if session:
                 record_access(session[1], "logout")
             return self.redirect("/login", cookie="")
-        if path in ("/admin-ips", "/agent"):
+        if path in ("/admin-ips", "/agent", "/agent/harness"):
             return self.post_settings(path)
         if path != "/login":
             return self.send_html(404, page("없음", "<main><h1>찾을 수 없습니다.</h1></main>"))
@@ -1718,10 +1817,30 @@ class Handler(BaseHTTPRequestHandler):
         # 32 KiB: a pasted list with Korean memos is percent-encoded to roughly three times its length.
         if not 0 <= length <= 32768:
             return self.send_html(413, page("오류", "<main>요청이 너무 큽니다.</main>", user))
-        values = parse_qs(self.rfile.read(length).decode("utf-8", "replace"), keep_blank_values=False)
+        values = parse_qs(self.rfile.read(length).decode("utf-8", "replace"), keep_blank_values=path == "/agent/harness")
         form = {k: v[0] for k, v in values.items()}
         if not hmac.compare_digest(form.get("csrf", "").encode(), csrf_token(self.token()).encode()):
             return self.send_html(403, page("오류", f'<main><h1>요청을 확인할 수 없습니다.</h1><p><a href="{path}">돌아가기</a></p></main>', user))
+        if path == "/agent/harness":
+            draft = None
+            try:
+                action = form.get("action")
+                if any(len(v) != 1 for v in values.values()) or action not in ("save", "preview_review", "preview_report"):
+                    raise ValueError("잘못된 설정 요청입니다.")
+                draft = agent.parse_harness(form)
+                for text in (draft["common"], draft["review"]["note"], draft["report"]["note"]):
+                    if mask(text) != text or HARNESS_SENSITIVE.search(text):
+                        raise ValueError("규약과 지침에 개인정보, IP 주소 또는 인증 정보로 보이는 값이 있습니다. 제거한 뒤 다시 시도하세요.")
+                if action != "save":
+                    agent.validate_harness(draft)
+                    result = harness_page(self.token(), {}, draft=draft, preview=action.removeprefix("preview_"))
+                    return self.send_html(200, page(*result, user=user))
+                with connect() as db:
+                    agent.save_harness(db, draft, user, int(time.time()))
+            except ValueError as error:
+                result = harness_page(self.token(), {}, draft=draft, error=str(error))
+                return self.send_html(400, page(*result, user=user))
+            return self.redirect("/agent/harness?saved=1")
         if path == "/agent":
             try:
                 with connect() as db:
