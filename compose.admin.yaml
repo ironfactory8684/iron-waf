@@ -1,5 +1,5 @@
 # Admin UI with reports and alerts, published on loopback only. Reach it through an SSH tunnel.
-# Read-only except the time-limited admin IP list, which scripts/admin_ip.py applies from the host.
+# Only the host applies admin IP changes. Agent jobs cannot write WAF configuration.
 # Audit events move from container stdout to a size-limited tmpfs that the UI ingests.
 x-python: &python
   image: python@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8
@@ -33,6 +33,8 @@ services:
       # Starting before the WAF is healthy would send a false "WAF down" alert.
       waf:
         condition: service_healthy
+    extra_hosts:
+      - host.docker.internal:host-gateway
     ports:
       - "127.0.0.1:${ADMIN_PORT:-18090}:8090"
     environment:
@@ -45,6 +47,14 @@ services:
       ADMIN_ARCHIVE_DAY_MB: "${ADMIN_ARCHIVE_DAY_MB:-200}"
       # The host sync script alone needs bucket credentials.
       ARCHIVE_PROVIDER: "${ARCHIVE_PROVIDER:-${ARCHIVE_S3_BUCKET:+legacy}}"
+      AGENT_OPENAI_API_KEY: "${AGENT_OPENAI_API_KEY:-}"
+      AGENT_OPENAI_MODELS: "${AGENT_OPENAI_MODELS:-}"
+      AGENT_ANTHROPIC_API_KEY: "${AGENT_ANTHROPIC_API_KEY:-}"
+      AGENT_ANTHROPIC_MODELS: "${AGENT_ANTHROPIC_MODELS:-}"
+      AGENT_GEMINI_API_KEY: "${AGENT_GEMINI_API_KEY:-}"
+      AGENT_GEMINI_MODELS: "${AGENT_GEMINI_MODELS:-}"
+      AGENT_OLLAMA_URL: "${AGENT_OLLAMA_URL:-}"
+      AGENT_OLLAMA_MODELS: "${AGENT_OLLAMA_MODELS:-}"
       # Slack-compatible incoming webhook ({"text": ...}). Empty: alerts are only shown in the UI.
       ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
       ALERT_INTERVAL: "${ALERT_INTERVAL:-60}"
@@ -56,7 +66,10 @@ services:
       REQUEST_BODY_NOFILES_LIMIT: "${REQUEST_BODY_NOFILES_LIMIT:-1048576}"
     volumes:
       - ./admin/app.py:/app/app.py:ro
+      - ./admin/agent.py:/app/agent.py:ro
+      - ./admin/skills.py:/app/skills.py:ro
       - ./admin/world.json:/app/world.json:ro
+      - ./rules/custom.conf:/app/custom.conf:ro
       - ./rules/before-crs.conf:/app/before-crs.conf:ro
       # The admin IP list the WAF has loaded, to show which temporary entries are applied yet.
       - ./rules/admin-ips.txt:/app/admin-ips.txt:ro

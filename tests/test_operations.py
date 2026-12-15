@@ -1,7 +1,10 @@
 """Offline regression tests. No Docker daemon, API keys, bucket or listening socket needed."""
 import gzip
+import http.client
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,11 +13,25 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
+from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from admin import app, skills
+from admin import agent, app
+
+
+# Feed real HTTP requests directly to BaseHTTPRequestHandler. No network listener.
+def request(path, data=None, cookie=""):
+    body = urlencode(data).encode() if data else b""
+    method = "POST" if data else "GET"
+    raw = (f"{method} {path} HTTP/1.0\r\nHost: localhost\r\nCookie: {cookie}\r\n"
+           f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+    client = MagicMock()
+    client.makefile.return_value = io.BytesIO(raw)
+    app.Handler(client, ("127.0.0.1", 1234), MagicMock())
+    reply = b"".join(call.args[0] for call in client.sendall.call_args_list).decode()
+    return int(reply.split()[1]), reply
 
 
 class AgentTests(unittest.TestCase):
@@ -23,16 +40,31 @@ class AgentTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.enter(patch.object(app, "DB_PATH", str(self.root / "admin.db")))
+        self.enter(patch.dict(os.environ, {"AGENT_OLLAMA_URL": "http://model:11434",
+                                           "AGENT_OLLAMA_MODELS": "qwen3:8b, local"}, clear=True))
         app.init_db()
-        self.now = int(datetime(2026, 12, 14, 8, 0, tzinfo=app.KST).timestamp())  # Monday
+        self.now = int(datetime(2026, 12, 14, 8, 0, tzinfo=agent.KST).timestamp())  # Monday
+        self.form = dict(task="review", target="ollama:qwen3:8b", days="7", frequency="daily",
+                         clock="08:00", weekday="0", action="save")
 
     def enter(self, mock):
         self.addCleanup(mock.stop)
         return mock.start()
 
+    def save(self, **overrides):
+        with app.connect() as db:
+            agent.configure(db, dict(self.form, **overrides), "alice", self.now)
+
+    def query(self, sql):
+        with app.connect() as db:
+            return db.execute(sql).fetchall()
+
+    def run_worker(self):
+        return agent.work_once(app.connect, ROOT / "rules/before-crs.conf", ROOT / "rules/custom.conf")
+
     def test_sidebar_current_item_and_subpages(self):
-        for title, href in (("대시보드", "/"), ("이벤트 상세", "/events"),
-                            ("출발 국가 지도", "/map"), ("알림 기록", "/alerts"),
+        for title, href in (("대시보드", "/"), ("이벤트 상세", "/events"), ("실행 결과", "/agent"),
+                            ("작업 미리보기", "/agent"), ("출발 국가 지도", "/map"), ("알림 기록", "/alerts"),
                             ("허용 IP 변경 이력", "/admin-ips"), ("접속 기록", "/access")):
             html = app.page(title, "<main></main>", "alice")
             self.assertIn('<aside class="sidebar">', html)
@@ -78,6 +110,30 @@ class AgentTests(unittest.TestCase):
             self.assertRegex(path, r"^[M0-9,Z ]*$")
             self.assertTrue(0 <= x <= 1000 and 0 <= y <= 405)
 
+    def test_preview_has_no_side_effects_and_uses_worker_snapshot(self):
+        with app.connect() as db:
+            db.execute("INSERT INTO events(id,ts,blocked,ip,path,message) VALUES(1,?,1,'192.0.2.42','/private','secret')",
+                       (self.now,))
+            db.execute("INSERT INTO hits VALUES(1,'10110','secret')")
+        with patch.dict(os.environ, {}, clear=True), patch.object(agent, "post_json") as send, \
+                patch.object(time, "time", return_value=self.now), \
+                patch.multiple(app, RULES_FILE=ROOT / "rules/before-crs.conf", CUSTOM_FILE=ROOT / "rules/custom.conf"):
+            before = self.query("SELECT * FROM agent_jobs")
+            for task in agent.TASKS:
+                preview = app.agent_preview({"task": task, "days": "7"})[1]
+                self.assertIn("모델을 호출하거나 예약 설정을 변경하지 않습니다", preview)
+                self.assertIn("hours=168&amp;rule=10110", preview)
+                self.assertNotIn("192.0.2.42", preview)
+                self.assertNotIn("/private", preview)
+                self.assertNotIn("secret", preview)
+                with app.connect() as db:
+                    snapshot = agent.snapshot(db, task, 7, self.now, app.RULES_FILE, app.CUSTOM_FILE)
+                self.assertIn(app.e(snapshot), preview)
+                self.assertEqual("로컬 규칙 점검 범위" in preview, task == "review")
+            send.assert_not_called()
+            self.assertFalse(self.query("SELECT * FROM agent_runs"))
+            self.assertEqual(self.query("SELECT * FROM agent_jobs"), before)
+
     def test_each_skill_limits_instructions_and_evidence(self):
         with app.connect() as db:
             db.executemany("INSERT INTO events(id,ts,blocked) VALUES(?,?,?)",
@@ -96,10 +152,15 @@ class AgentTests(unittest.TestCase):
                 "integrity": {"local_custom", "local_exclusions", "duplicate_local_ids"},
                 "exceptions": {"local_custom", "local_exclusions"},
             }
-            for key in skills.CATALOG:
-                task = "review" if key in skills.AVAILABLE["review"] else "report"
+            for key in agent.skills.CATALOG:
+                task = "review" if key in agent.skills.AVAILABLE["review"] else "report"
                 with self.subTest(key=key):
-                    evidence = skills.snapshot(db, task, 1, self.now, ROOT / "rules/before-crs.conf",
+                    config = agent.default_harness()
+                    config[task]["skills"] = [key]
+                    prompt = agent.build_plan(config, task)["instructions"]
+                    for other, skill in agent.skills.CATALOG.items():
+                        self.assertEqual(skill.instruction in prompt, key == other)
+                    evidence = agent.snapshot(db, task, 1, self.now, ROOT / "rules/before-crs.conf",
                                               ROOT / "rules/custom.conf", [key])
                     self.assertNotIn("private-", evidence)
                     data = json.loads(evidence)
@@ -118,6 +179,195 @@ class AgentTests(unittest.TestCase):
                     if key == "trend":
                         self.assertEqual(data["first_half"], {"detections": 1, "blocked": 1})
                         self.assertEqual(data["second_half"], {"detections": 2, "blocked": 1})
+
+    def test_next_kst(self):
+        self.assertIsNone(agent.next_run("manual", 0, "00:00", self.now))
+        self.assertEqual(agent.next_run("daily", 0, "08:00", self.now), self.now + 86400)
+        self.assertEqual(agent.next_run("weekly", 0, "08:00", self.now), self.now + 7 * 86400)
+        self.assertEqual(agent.next_run("weekly", 0, "08:01", self.now), self.now + 60)
+        self.assertEqual(agent.next_run("weekly", 2, "00:00", self.now), self.now + 40 * 3600)
+
+    def test_persistence_catchup_duplicate_and_stop(self):
+        self.save()
+        self.save(task="report", frequency="weekly", days="1", target="ollama:local")
+        app.init_db()
+        with app.connect() as db:
+            self.assertIsNone(agent.claim(db, self.now + 1))
+        later = self.now + 4 * 86400
+        with app.connect() as db:
+            row = agent.claim(db, later)
+            self.assertEqual((row["task"], row["requested_by"]), ("review", "@schedule"))
+        with app.connect() as db:
+            self.assertIsNone(agent.claim(db, later + 1))
+            db.execute("UPDATE agent_runs SET state='done'")
+        self.assertEqual(len(self.query("SELECT * FROM agent_runs")), 1)
+        self.assertEqual(self.query("SELECT next_run FROM agent_jobs WHERE task='review'")[0][0], later + 86400)
+        self.save(frequency="manual", target="")
+        self.assertIsNone(self.query("SELECT next_run FROM agent_jobs WHERE task='review'")[0][0])
+        with app.connect() as db:
+            self.assertEqual(agent.claim(db, later + 7 * 86400)["task"], "report")
+
+    def test_restart_does_not_repeat_provider_call(self):
+        self.save(frequency="manual", action="run")
+        self.save(frequency="manual", action="run", task="report")
+        with app.connect() as db:
+            self.assertEqual(agent.claim(db, self.now)["task"], "review")
+        # Simulate a restart with one interrupted and one still queued job.
+        with patch.object(agent.WAKE, "wait", side_effect=StopIteration), \
+                patch.object(agent, "generate", return_value="done") as send:
+            with self.assertRaises(StopIteration):
+                agent.run_forever(app.connect, ROOT / "rules/before-crs.conf", ROOT / "rules/custom.conf")
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[1], "report")
+        self.assertEqual([row[0] for row in self.query("SELECT state FROM agent_runs ORDER BY id")], ["failed", "done"])
+
+    def test_bounded_history_and_default_off(self):
+        self.assertFalse(self.run_worker())
+        self.assertFalse(self.query("SELECT * FROM agent_runs"))
+        with app.connect() as db:
+            for i in range(agent.HISTORY + 3):
+                agent.enqueue(db, self.form, "alice", self.now + i)
+                db.execute("UPDATE agent_runs SET state='done' WHERE state='queued'")
+        rows = self.query("SELECT id FROM agent_runs ORDER BY id")
+        self.assertEqual((rows[0][0], len(rows)), (4, agent.HISTORY))
+
+    def test_review_flags_configuration_without_sending_source(self):
+        rule_file = self.root / "rules.conf"
+        rule_file.write_text('SecRuleRemoveById 12345\nSecAction "id:10001,phase:1,pass,msg:\'internal-only\'"\n')
+        with app.connect() as db:
+            evidence = agent.snapshot(db, "review", 1, self.now, rule_file, rule_file)
+        data = json.loads(evidence)
+        self.assertEqual(data["duplicate_local_ids"], ["10001"])
+        self.assertEqual(data["local_custom"]["global_exclusion_count"], 1)
+        self.assertNotIn("internal-only", evidence)
+
+    def test_validation_and_duplicate_submission(self):
+        for bad in [dict(task="other"), dict(clock="24:00"), dict(weekday="7"), dict(days="-1"), dict(target=""),
+                    dict(frequency="always"), dict(target="ollama:missing"), dict(action="delete")]:
+            with self.assertRaises(ValueError):
+                self.save(**bad)
+        self.save(action="run")
+        with self.assertRaises(ValueError):
+            self.save(action="run")
+        self.assertEqual(len(self.query("SELECT * FROM agent_runs")), 1)
+        self.assertEqual(len(self.query("SELECT * FROM access_log")), 1)
+
+    def test_snapshot_privacy_and_rule_inventory(self):
+        with app.connect() as db:
+            db.execute("INSERT INTO events(id,ip,ts,blocked,host,path,message) VALUES(1,?, ?,1,?,?,?)",
+                       ("192.0.2.1", self.now, "private.example", "/sensitive", "IGNORE THIS"))
+            db.executemany("INSERT INTO hits VALUES (1,?,?)", [(r, "IGNORE THIS") for r in ("10110","10110","INJECT")])
+            db.execute("INSERT INTO limited(ts,ip,path,auth) VALUES (?,?,?,1)", (self.now, "192.0.2.1", "/sensitive"))
+            for task in agent.TASKS:
+                evidence = agent.snapshot(db, task, 1, self.now, ROOT / "rules/before-crs.conf", ROOT / "rules/custom.conf")
+                for secret in ("192.0.2.1", "private.example", "/sensitive", "IGNORE", "INJECT", "json.content", "@rx"):
+                    self.assertNotIn(secret, evidence)
+                data = json.loads(evidence)
+                self.assertEqual(data["top_rules"], [dict(rule_id="10110", requests=1, blocked=1)])
+                self.assertEqual(data["login_rate_limit_events"], 1)
+                if task == "review":
+                    self.assertIn("10110", [r["id"] for r in data["local_custom"]["rules"]])
+                    self.assertEqual(data["local_exclusions"]["rules"][0]["excluded_rule_ids"], ["941100", "941160"])
+                else:
+                    self.assertNotIn("local_custom", data)
+
+    def test_provider_requests_and_text_parsing(self):
+        responses = {
+            "openai": ("/v1/responses", {"status": "completed", "output": [
+                {"type": "reasoning"}, {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}),
+            "anthropic": ("/v1/messages", {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}),
+            "gemini": ("/v1beta/models/m:generateContent", {"candidates": [
+                {"content": {"parts": [{"thought": True, "text": "hide"}, {"text": "ok"}]}, "finishReason": "STOP"}]}),
+            "ollama": ("/api/chat", {"done": True, "message": {"content": "ok"}}),
+        }
+        for provider, (path, result) in responses.items():
+            prefix = "AGENT_" + provider.upper()
+            os.environ[prefix + "_MODELS"] = "m"
+            os.environ[prefix + "_API_KEY"] = "synthetic-key"
+            with patch.object(agent, "post_json", return_value=result) as send:
+                self.assertEqual(agent.generate(provider + ":m", "review", "aggregate", "적용된 규약"), "ok")
+                url, headers, payload = send.call_args.args
+                self.assertTrue(url.endswith(path))
+                self.assertEqual("synthetic-key" in str(headers), provider != "ollama")
+                self.assertNotIn("synthetic-key", url + str(payload))
+                self.assertIn("aggregate", str(payload))
+                self.assertIn("적용된 규약", str(payload))
+                self.assertNotIn("synthetic-key", app.agent_page("session", {})[1])
+        with patch.object(agent, "post_json") as send:
+            with self.assertRaises(agent.ProviderError):
+                agent.generate("openai:unlisted", "report", "aggregate")
+            send.assert_not_called()
+
+    def test_redirect_and_oversize_are_rejected(self):
+        with patch.object(http.client, "HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 302
+            with self.assertRaisesRegex(agent.ProviderError, "302"):
+                agent.post_json("https://example.invalid/start", {}, {})
+            response.read.assert_not_called()
+            connection.return_value.request.assert_called_once()
+            response.status = 200
+            response.read.return_value = b"x" * (agent.MAX_RESPONSE + 1)
+            with self.assertRaises(agent.ProviderError):
+                agent.post_json("https://example.invalid/start", {}, {})
+
+    def test_failure_is_sanitized_and_worker_continues(self):
+        self.save(action="run", frequency="manual")
+        with patch.object(agent, "post_json", side_effect=OSError("sensitive url")):
+            self.assertTrue(self.run_worker())
+        self.assertNotIn("sensitive url", app.agent_run_page(1)[1])
+        self.assertIn("실패", app.agent_run_page(1)[1])
+        self.save(action="run", frequency="manual")
+        del os.environ["AGENT_OLLAMA_URL"]
+        with patch.object(agent, "post_json") as send:
+            self.run_worker()
+            send.assert_not_called()
+        self.assertIn("실패", app.agent_run_page(2)[1])
+        self.assertFalse(self.run_worker())
+
+    def test_admin_http_and_worker(self):
+        self.enter(patch.object(app, "USERS", {"alice": app.hash_password("test-password")}))
+        self.enter(patch.object(app, "SESSIONS", {}))
+        self.assertEqual(request("/agent")[0], 303)
+        for path in ("/map", "/agent/preview?task=review"):
+            self.assertEqual(request(path)[0], 303)
+        self.assertEqual(request("/agent/1")[0], 303)
+        self.assertEqual(request("/agent", self.form)[0], 303)
+        status, response = request("/login", {"user": "alice", "password": "test-password"})
+        self.assertEqual(status, 303)
+        cookie = re.search(r"Set-Cookie: (waf_admin=[^;]+)", response)[1]
+        self.assertIn("출발 국가 지도", request("/map", cookie=cookie)[1])
+        self.assertIn("운영 보고서 · 입력 미리보기", request("/agent/preview?task=report", cookie=cookie)[1])
+        status, response = request("/agent", cookie=cookie)
+        self.assertEqual(status, 200)
+        csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', response)[1]
+        self.assertEqual(request("/agent", self.form, cookie)[0], 403)
+        form = dict(self.form, action="run", frequency="manual", csrf=csrf)
+        self.assertEqual(request("/agent", dict(form, target="fake"), cookie)[0], 400)
+        self.assertEqual(request("/agent", form, cookie)[0], 303)
+        with patch.object(http.client, "HTTPConnection") as connection:
+            reply = connection.return_value.getresponse.return_value
+            reply.status = 200
+            reply.read.return_value = b'{"done":true,"message":{"content":"<script>output</script>"}}'
+            self.run_worker()
+            method, url, body, headers = connection.return_value.request.call_args.args
+            self.assertEqual((method, url, json.loads(body)["model"]), ("POST", "/api/chat", "qwen3:8b"))
+        status, detail = request("/agent/1", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("완료", detail)
+        self.assertIn("&lt;script&gt;output", detail)
+        self.assertNotIn("<script>", detail)
+        self.assertIn("local_exclusions", detail)
+        self.assertEqual(request("/agent/1.txt")[0], 303)
+        status, content = request("/agent/1.txt", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("Content-Type: text/plain", content)
+        self.assertIn('attachment; filename="waf-review-1.txt"', content)
+        self.assertNotIn("local_exclusions", content)
+        self.assertIn("output", content)
+        self.assertEqual(request("/agent/999", cookie=cookie)[0], 404)
+        self.assertIn("에이전트 수동 실행", request("/access", cookie=cookie)[1])
+        self.assertEqual(request("/admin-ips", dict(action="add", ip="192.0.2.3", period="7", note="test", csrf=csrf), cookie)[0], 303)
 
 
 class ArchiveTests(unittest.TestCase):

@@ -10,6 +10,7 @@ import re
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -330,9 +331,8 @@ def unit_checks(admin, output):
 
 def admin_checks(base_env, output):
     """Run the real WAF and admin UI together; every audit value here is attacker-shaped."""
-    spec = importlib.util.spec_from_file_location("waf_admin", ROOT / "admin" / "app.py")
-    admin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(admin)
+    sys.path.insert(0, str(ROOT))
+    from admin import app as admin
     project = "waf-admin-test-" + uuid.uuid4().hex[:8]
     password = uuid.uuid4().hex
     port, tls_port, admin_port = free_port(), free_port(), free_port()
@@ -414,7 +414,7 @@ def admin_checks(base_env, output):
 
         status, headers, _ = ui("/")
         check(status == 303 and headers["Location"] == "/login", "Admin: dashboard requires login")
-        check(all(ui(p)[0] == 303 for p in ("/rules", "/events/1", "/reports", "/map", "/alerts", "/access", "/admin-ips", "/export.csv")),
+        check(all(ui(p)[0] == 303 for p in ("/rules", "/events/1", "/reports", "/map", "/agent", "/agent/preview", "/agent/1", "/alerts", "/access", "/admin-ips", "/export.csv")),
               "Admin: every page requires login")
         check(ui("/login", host="evil.invalid")[0] == 421, "Admin: unknown Host rejected")
         status, headers, _ = ui("/login", "POST", urlencode({"user": "alice", "password": "wrong"}))
