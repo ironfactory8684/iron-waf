@@ -43,6 +43,8 @@ services:
       ADMIN_MAX_EVENTS: "${ADMIN_MAX_EVENTS:-100000}"
       ADMIN_ARCHIVE_DAYS: "${ADMIN_ARCHIVE_DAYS:-365}"
       ADMIN_ARCHIVE_DAY_MB: "${ADMIN_ARCHIVE_DAY_MB:-200}"
+      # The host sync script alone needs bucket credentials.
+      ARCHIVE_PROVIDER: "${ARCHIVE_PROVIDER:-${ARCHIVE_S3_BUCKET:+legacy}}"
       # Slack-compatible incoming webhook ({"text": ...}). Empty: alerts are only shown in the UI.
       ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
       ALERT_INTERVAL: "${ALERT_INTERVAL:-60}"

@@ -1,0 +1,9 @@
+# Optional overlay after compose.admin.yaml. Prepare the directory for UID 101 first.
+services:
+  admin:
+    volumes:
+      - type: bind
+        source: ${ARCHIVE_LOCAL_DIR:?Set ARCHIVE_LOCAL_DIR to an existing absolute path}
+        target: /data/archive
+        bind:
+          create_host_path: false

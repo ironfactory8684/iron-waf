@@ -43,7 +43,7 @@ RETENTION_DAYS = int(env("ADMIN_RETENTION_DAYS", "30"))
 MAX_EVENTS = int(env("ADMIN_MAX_EVENTS", "100000"))
 # Masked NDJSON per KST day: the long-term copy for audits and for shipping to an external log system.
 ARCHIVE_DIR = env("ADMIN_ARCHIVE_DIR", "/data/archive")
-ARCHIVE_DAYS = int(env("ADMIN_ARCHIVE_DAYS", "365"))
+ARCHIVE_DAYS = max(0, int(env("ADMIN_ARCHIVE_DAYS", "365")))
 ARCHIVE_DAY_BYTES = int(env("ADMIN_ARCHIVE_DAY_MB", "200")) * 1024 * 1024
 ACCESS_LOG_DAYS = 730  # Admin sign-ins, exports and alert history; tiny, kept for two years.
 GEOIP_DIR = env("GEOIP_DIR", "/geo")
@@ -1010,12 +1010,16 @@ def rules_page():
     crs = row["crs"] if row else "이벤트 수집 후 표시"
     rows = "".join(f'<tr><td class="nowrap"><a href="{e(link(hours="720", rule=r[0]))}">{e(r[0])}</a></td><td>{e(r[2])}</td><td class="num">{r[1]:,}</td></tr>'
                    for r in triggered)
+    provider = env("ARCHIVE_PROVIDER") or "local"
+    destination = {"local": "서버만", "ncp": "서버 + 네이버 클라우드", "aws": "서버 + AWS S3",
+                   "s3": "서버 + S3 호환", "legacy": "서버 + S3 (기존 설정)"}.get(provider, "설정 오류")
     archive_text = f"{ARCHIVE_DAYS}일, 하루 최대 {ARCHIVE_DAY_BYTES // 1048576} MB" if ARCHIVE_DAYS else "끔"
     body = (f'<main><h1>정책</h1>{banners()}<div class="grid"><section class="card"><h2>적용 상태</h2><dl>'
             f'<dt>동작 모드</dt><dd><span class="tag {"ok" if mode == "On" else "detected"}">{"차단" if mode == "On" else "탐지"}</span> <code>{e(mode)}</code></dd>'
             f'<dt>룰셋</dt><dd>{e(crs)}</dd><dt>요청 전체 상한</dt><dd>{e(env("REQUEST_BODY_LIMIT", "-"))} bytes</dd>'
             f'<dt>파일 외 본문 상한</dt><dd>{e(env("REQUEST_BODY_NOFILES_LIMIT", "-"))} bytes</dd>'
             f'<dt>화면 보관</dt><dd>{RETENTION_DAYS}일, 최대 {MAX_EVENTS:,}건</dd>'
+            f'<dt>저장 대상 설정</dt><dd>{destination if ARCHIVE_DAYS else "장기 보관 꺼짐"}</dd>'
             f'<dt>장기 보관(파일)</dt><dd>{archive_text}' + (f' · 상한 초과로 버린 기록 {dropped:,}건' if dropped else "") + '</dd>'
             '<dt>속도 제한</dt><dd><code>.env</code>의 <code>RATE_LIMIT_*</code>, <code>CONN_LIMIT_PER_IP</code></dd></dl></section>'
             '<section class="card"><h2>변경 방법</h2><p class="muted" style="margin-top:0">모드와 규칙은 화면에서 바꿀 수 없고 서버에서 변경합니다. 화면에서 바꾸는 것은 <a href="/admin-ips">기한부 허용 IP</a>뿐입니다.</p>'
