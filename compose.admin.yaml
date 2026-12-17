@@ -55,7 +55,7 @@ services:
       AGENT_GEMINI_MODELS: "${AGENT_GEMINI_MODELS:-}"
       AGENT_OLLAMA_URL: "${AGENT_OLLAMA_URL:-}"
       AGENT_OLLAMA_MODELS: "${AGENT_OLLAMA_MODELS:-}"
-      # Slack-compatible incoming webhook ({"text": ...}). Empty: alerts are only shown in the UI.
+      # Optional server-managed destination, in addition to channels configured in the UI.
       ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
       ALERT_INTERVAL: "${ALERT_INTERVAL:-60}"
       ALERT_SPIKE_EVENTS: "${ALERT_SPIKE_EVENTS:-200}"
@@ -66,6 +66,7 @@ services:
       REQUEST_BODY_NOFILES_LIMIT: "${REQUEST_BODY_NOFILES_LIMIT:-1048576}"
     volumes:
       - ./admin/app.py:/app/app.py:ro
+      - ./admin/webhooks.py:/app/webhooks.py:ro
       - ./admin/agent.py:/app/agent.py:ro
       - ./admin/skills.py:/app/skills.py:ro
       - ./admin/world.json:/app/world.json:ro

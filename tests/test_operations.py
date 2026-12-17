@@ -463,6 +463,62 @@ class AgentTests(unittest.TestCase):
         self.assertIn("실패", app.agent_run_page(2)[1])
         self.assertFalse(self.run_worker())
 
+    def test_channel_management_and_delivery(self):
+        hooks = app.webhooks
+        self.enter(patch.object(app, "SESSIONS", {"demo": (time.time()+60, "alice")}))
+        self.enter(patch.object(app, "ALERT_WEBHOOK", ""))
+        url = "/alerts/channels"
+        cookie = "waf_admin=demo"
+        slack = "https://hooks.slack.com/services/T01/B02/secretToken"
+        discord = "https://discord.com/api/webhooks/123/secretToken"
+        form = dict(csrf=app.csrf_token("demo"), provider="slack", action="save", url=slack)
+        self.assertEqual(request(url)[0], 303)
+        self.assertEqual(request(url, dict(form, csrf="bad"),cookie)[0],403)
+        with patch.object(hooks, "send") as send:
+            for bad in ("http://127.0.0.1/hook","https://hooks.slack.com.fake/services/T/B/C",
+                        "https://user@hooks.slack.com/services/T/B/C",discord,slack.replace(".com/",".com:8000/")):
+                self.assertEqual(request(url,dict(form,url=bad),cookie)[0],400)
+            self.assertEqual(request(url,form,cookie)[0],303)
+            self.assertEqual(request(url,dict(form,provider="discord",url=discord),cookie)[0],303)
+            self.assertNotIn("secretToken",request(url,cookie=cookie)[1])
+            self.assertNotIn("secretToken",request("/access",cookie=cookie)[1])
+            send.assert_not_called()
+            send.return_value=True
+            self.assertEqual(request(url,dict(form,action="test"),cookie)[0],303)
+            send.assert_called_once_with(slack,"[iron-waf] 알림 채널 연결 테스트")
+        with app.connect() as db:
+            hooks.enqueue(db,"",1,"policy","발생","정책 #1")
+        with patch.object(hooks,"send",side_effect=lambda u,t:u==slack) as send:
+            hooks.deliver(app.connect,"","localhost")
+            self.assertEqual(send.call_count,2)
+            self.assertIn("재시도 예정",request("/alerts/history",cookie=cookie)[1])
+        with patch.object(hooks,"send",return_value=True) as send:
+            hooks.deliver(app.connect,"","localhost")
+            send.assert_called_once_with(discord,"[WAF localhost] 정책 #1")
+            self.assertEqual(self.query("SELECT sent FROM alerts")[0][0],1)
+        for action in ("disable","enable","delete"):
+            self.assertEqual(request(url,dict(form,action=action),cookie)[0],303)
+        with app.connect() as db:
+            self.assertEqual(hooks.channels(db,discord),{"env":discord})
+
+    def test_webhook_formats_and_rotation(self):
+        hooks = app.webhooks
+        teams = "https://example.environment.api.powerplatform.com/powerautomate/automations/direct/workflows/a/triggers/manual/paths/invoke?sig=abc"
+        google = "https://chat.googleapis.com/v1/spaces/ABC/messages?key=123&token=456"
+        discord = "https://discord.com/api/webhooks/123/token"
+        for key,url in (("teams",teams),("google",google),("discord",discord)):
+            hooks.validate(key,url)
+        self.assertEqual(hooks.payload(teams,"x")["attachments"][0]["content"]["type"],"AdaptiveCard")
+        self.assertEqual(hooks.payload(google,"x"),{"text":"x"})
+        self.assertEqual(hooks.payload(discord+"/slack","x"),{"text":"x"})
+        self.assertEqual(hooks.payload(discord,"x"),{"content":"x","allowed_mentions":{"parse":[]}})
+        with app.connect() as db:
+            hooks.enqueue(db,teams,1,"waf_down","발생","test")
+        with patch.object(hooks,"send") as send:
+            hooks.deliver(app.connect,google,"localhost")
+            send.assert_not_called()
+        self.assertEqual(self.query("SELECT status FROM webhook_delivery")[0][0],-2)
+
     def test_agent_main_dashboards(self):
         self.enter(patch.object(app, "SESSIONS", {"demo": (time.time()+60, "alice")}))
         cookie = "waf_admin=demo"

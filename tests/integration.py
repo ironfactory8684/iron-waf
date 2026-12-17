@@ -311,7 +311,8 @@ def unit_checks(admin, output):
               "Ingest: a line longer than one read is skipped and later lines still arrive")
     posts, webhook_up = [], [False]
     admin.alert_conditions = lambda: {"waf_down": "down"}
-    admin.notify = lambda text: posts.append(text) or int(webhook_up[0])
+    admin.ALERT_WEBHOOK = "https://example.invalid/hook"
+    admin.webhooks.send = lambda url, text: posts.append(text) or int(webhook_up[0])
     admin.check_alerts()
     webhook_up[0] = True
     admin.check_alerts()

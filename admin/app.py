@@ -23,7 +23,6 @@ import sqlite3
 import sys
 import threading
 import time
-import urllib.request
 from array import array
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -32,9 +31,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 if __package__:
-    from . import agent
+    from . import agent, webhooks
 else:
-    import agent
+    import agent, webhooks
 
 env = os.environ.get
 AUDIT_LOG = env("AUDIT_LOG", "/audit/audit.log")
@@ -103,7 +102,7 @@ COUNTRY_NAMES = {"KR": "대한민국", "US": "미국", "CN": "중국", "JP": "�
                  "TW": "대만", "-": "사설·내부망", "": "알 수 없음"}
 ALERT_TITLES = {"waf_down": "WAF 중단", "service_down": "서비스 응답 이상", "pipeline": "로그 수집 중단",
                 "spike": "공격 급증", "leak": "개인정보 유출 의심", "limit_spike": "속도 제한 급증", "audit_full": "로그 공간 부족"}
-ACTIONS = {"login": "로그인", "login_failed": "로그인 실패", "locked": "로그인 잠금", "logout": "로그아웃", "export": "내보내기",
+ACTIONS = {"webhook": "알림 채널 설정", "login": "로그인", "login_failed": "로그인 실패", "locked": "로그인 잠금", "logout": "로그아웃", "export": "내보내기",
            "agent_save": "에이전트 설정", "agent_run": "에이전트 수동 실행",
            "agent_harness": "스킬과 하네스 변경",
            "ip_add": "허용 IP 추가", "ip_remove": "허용 IP 회수", "ip_import": "허용 IP 가져오기"}
@@ -255,6 +254,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS admin_ips (ip TEXT PRIMARY KEY, until TEXT, note TEXT, user TEXT, ts INTEGER);
         """)
         agent.init_db(db)
+        webhooks.init(db)
 
 
 def meta(db, key, default=0):
@@ -407,37 +407,8 @@ def probe(path, host, headers=None):
 
 
 ALERTS = {}  # kind -> message while active; replaced whole by the alert thread.
-UNSENT = []  # (alerts row id, text) whose webhook post failed. ponytail: in memory, newest 20; a restart drops them.
 STARTED = time.time()
-
-
-# Teams retired its {"text"} connector webhooks in 2025; a Power Automate "Workflows" webhook wants an Adaptive Card.
-# ponytail: detect Teams by the webhook host instead of adding a format setting. Add one when a third format shows up.
-TEAMS_HOSTS = ("logic.azure.com", "webhook.office.com", "powerplatform.com", "powerautomate.com")
-
-
-def alert_payload(webhook, text):
-    """Slack-compatible {"text"} for Slack, Discord (/slack), KakaoWork and friends; Adaptive Card for Teams."""
-    host = urlsplit(webhook).hostname or ""
-    if not any(host == h or host.endswith("." + h) for h in TEAMS_HOSTS):
-        return {"text": text}
-    return {"type": "message", "attachments": [{
-        "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None,
-        "content": {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard",
-                    "version": "1.4", "body": [{"type": "TextBlock", "text": text, "wrap": True}]}}]}
-
-
-def notify(text):
-    """Post the alert to the webhook. None when no webhook is configured."""
-    if not ALERT_WEBHOOK:
-        return None
-    request = urllib.request.Request(ALERT_WEBHOOK, data=json.dumps(alert_payload(ALERT_WEBHOOK, text)).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return int(200 <= response.status < 300)
-    except (OSError, ValueError):
-        return 0
+alert_payload = webhooks.payload
 
 
 def alert_conditions():
@@ -486,22 +457,15 @@ def alert_conditions():
 
 def check_alerts():
     global ALERTS
-    while UNSENT and notify(UNSENT[0][1]):
-        with connect() as db:
-            db.execute("UPDATE alerts SET sent = 1 WHERE id = ?", (UNSENT.pop(0)[0],))
     found = alert_conditions()
     changes = [(kind, "발생", message) for kind, message in found.items() if kind not in ALERTS]
     changes += [(kind, "복구", ALERTS[kind]) for kind in ALERTS if kind not in found]
     ALERTS = found
     for kind, state, message in changes:
         text = f"[WAF {SERVER}] {ALERT_TITLES[kind]} {state}" + (f": {message}" if state == "발생" else "")
-        sent = notify(text)
         with connect() as db:
-            row = db.execute("INSERT INTO alerts (ts, kind, state, message, sent) VALUES (?, ?, ?, ?, ?)",
-                             (int(time.time()), kind, state, message, sent)).lastrowid
-        if sent == 0:  # Retried at the start of every later check until it goes through.
-            UNSENT.append((row, text))
-            del UNSENT[:-20]
+            webhooks.enqueue(db, ALERT_WEBHOOK, int(time.time()), kind, state, text)
+    webhooks.deliver(connect, ALERT_WEBHOOK, SERVER)
 
 
 def alert_forever():
@@ -1158,12 +1122,68 @@ def export_csv(query):
     return kind, days, name, "﻿" + out.getvalue()  # BOM so Excel reads UTF-8 Korean.
 
 
+def alert_header(path):
+    tabs = (("/alerts", "알림 현황"), ("/alerts/channels", "알림 채널"), ("/alerts/history", "알림 기록"))
+    links = "".join(f'<a href="{url}"{" aria-current=page" if url == path else ""}>{title}</a>' for url,title in tabs)
+    return f'<main><h1>알림</h1><nav class="agent-tabs policy-tabs" aria-label="알림 메뉴">{links}</nav>'
+
+
+def channel_page(session, query, error=""):
+    with connect() as db:
+        saved = dict(db.execute("SELECT provider,enabled FROM webhook_channels"))
+    csrf = f'<input type="hidden" name="csrf" value="{csrf_token(session)}">'
+    body = alert_header("/alerts/channels")
+    if error:
+        body += f'<div role="alert" class="banner danger">{e(error)}</div>'
+    elif query.get("saved") in ("changed","tested"):
+        notice = "테스트 전송 요청을 서비스가 수락했습니다." if query["saved"]=="tested" else "채널 설정을 반영했습니다."
+        body += f'<div role="status" class="banner ok">{notice}</div>'
+    if ALERT_WEBHOOK:
+        legacy = webhooks.LABELS.get(webhooks.detect(ALERT_WEBHOOK), "기타 웹훅")
+        body += f'<div class="banner">서버 설정 · {legacy} 사용 중 · ALERT_WEBHOOK_URL은 서버에서 관리합니다.</div>'
+    hints = {"slack":"Slack 앱에서 채널별 Incoming Webhook URL을 복사하세요.",
+             "teams":"Teams 워크플로에서 웹후크 요청을 받을 때 사용하는 HTTP POST URL을 복사하세요.",
+             "discord":"채널 설정 → 연동 → 웹후크에서 URL을 복사하세요. 기본 주소와 /slack 주소를 지원합니다.",
+             "google":"Google Chat 스페이스의 앱 및 통합에서 수신 웹훅 URL을 복사하세요."}
+    body += ('<p class="muted">활성 채널 모두에 발생·복구 및 정책 알림을 보냅니다. 서비스별로 한 곳씩 연결할 수 있습니다. '
+             '주소는 관리자 DB에 저장하며 화면에 다시 표시하지 않습니다.</p><div class="grid jobs">')
+    for key,label in webhooks.LABELS.items():
+        exists = key in saved
+        enabled = saved.get(key)
+        status = "사용 중" if enabled else "중지됨" if exists else "미설정"
+        hidden = csrf + f'<input type="hidden" name="provider" value="{key}">'
+        body += (f'<section class="card"><div class="section-heading"><h2>{label}</h2>'
+                 f'<span class="tag {"ok" if enabled else "detected"}">{status}</span></div><p class="muted">{hints[key]}</p>'
+                 f'<div class="job-actions"><button type="button" class="primary" data-editor="hook-{key}">{"주소 변경" if exists else "연결하기"}</button>')
+        if exists:
+            body += (f'<form method="post" action="/alerts/channels" class="job-actions">{hidden}'
+                     '<button name="action" value="test">테스트 전송</button>'
+                     f'<button name="action" value="{"disable" if enabled else "enable"}">{"중지" if enabled else "다시 사용"}</button></form>'
+                     f'<details><summary>연결 삭제</summary><form method="post" action="/alerts/channels">{hidden}'
+                     '<button name="action" value="delete">주소 삭제 확인</button></form></details>')
+        body += (f'</div><dialog class="agent-dialog job" id="hook-{key}" aria-labelledby="title-{key}">'
+                 f'<div class="section-heading dialog-head"><h2 id="title-{key}">{label} 연결</h2><button type="button" data-close>닫기 ×</button></div>'
+                 f'<p>{hints[key]}</p><form method="post" action="/alerts/channels" autocomplete="off">{hidden}'
+                 '<label>웹훅 URL<input name="url" type="password" required maxlength="4096" placeholder="https://…" autocomplete="new-password"></label>'
+                 '<p class="muted">저장하면 다음 알림부터 전송됩니다. 테스트 전송은 별도 버튼으로 실행하세요.</p>'
+                 '<button class="primary" name="action" value="save">저장 및 사용</button></form></dialog></section>')
+    return "알림", body + f'</div>{AGENT_SCRIPT}</main>'
+
+
 def alert_table(rows):
-    sent = {None: "웹훅 없음", 1: "전송", 0: "전송 실패"}
+    deliveries = {}
+    if rows:
+        with connect() as db:
+            for ident,channel,status,attempts in db.execute(
+                    "SELECT alert_id,channel,status,attempts FROM webhook_delivery WHERE alert_id BETWEEN ? AND ? ORDER BY channel",
+                    (rows[-1]["id"],rows[0]["id"])):
+                result = {-2:"연결 변경", -1:"대기", 0:"재시도 예정" if attempts<3 else "실패", 1:"전송"}[status]
+                deliveries.setdefault(ident,[]).append(f'{webhooks.LABELS.get(channel,"서버 설정")} · {result}')
+    sent = {2: "일부 전송", -1: "대기", None: "웹훅 없음", 1: "전송", 0: "전송 실패"}
     history = "".join(
         f'<tr><td class="nowrap">{fmt_time(r["ts"])}</td><td>{e(ALERT_TITLES.get(r["kind"], r["kind"]))}</td>'
         f'<td><span class="tag {"blocked" if r["state"] == "발생" else "ok"}">{e(r["state"])}</span></td>'
-        f'<td>{e(r["message"])}</td><td class="nowrap">{sent.get(r["sent"], "")}</td></tr>' for r in rows)
+        f'<td>{e(r["message"])}</td><td class="nowrap">{"<br>".join(deliveries.get(r["id"], [])) or sent.get(r["sent"], "")}</td></tr>' for r in rows)
     return ('<div class="scroll"><table><thead><tr><th>시각(KST)</th><th>종류</th><th>상태</th><th>내용</th><th>전송</th></tr></thead>'
             f'<tbody>{history or "<tr><td colspan=5 class=muted>기록 없음</td></tr>"}</tbody></table></div>')
 
@@ -1173,20 +1193,21 @@ def alerts_history_page(query):
     with connect() as db:
         total = db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
         rows = db.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ? OFFSET ?", (PAGE_SIZE, (number - 1) * PAGE_SIZE)).fetchall()
-    return "알림 기록", ('<main><p><a href="/alerts">← 알림</a></p><h1>알림 기록</h1><section class="card">'
+    return "알림 기록", (alert_header("/alerts/history") + '<section class="card">'
                        + alert_table(rows) + pager("/alerts/history", {}, "page", number, total) + '</section></main>')
 
 
 def alerts_page():
     with connect() as db:
+        count = len(webhooks.channels(db, ALERT_WEBHOOK))
         total = db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
         rows = db.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (PREVIEW_ROWS,)).fetchall()
     active = "".join(f'<tr><td><span class="tag blocked">{e(ALERT_TITLES[k])}</span></td><td>{e(m)}</td></tr>' for k, m in ALERTS.items())
     body = (
-        f'<main><h1>알림</h1><div class="grid"><section class="card"><h2>현재 상태</h2><table><tbody>'
+        f'{alert_header("/alerts")}<div class="grid"><section class="card"><h2>현재 상태</h2><table><tbody>'
         f'{active or "<tr><td class=muted>발생 중인 알림이 없습니다.</td></tr>"}</tbody></table></section>'
         '<section class="card"><h2>설정</h2><dl>'
-        f'<dt>웹훅</dt><dd>{"설정됨" if ALERT_WEBHOOK else "없음 (화면에만 기록)"}</dd><dt>점검 주기</dt><dd>{ALERT_INTERVAL}초</dd>'
+        f'<dt>웹훅</dt><dd><a href="/alerts/channels">{str(count)+"개 사용 중" if count else "채널 연결하기"}</a></dd><dt>점검 주기</dt><dd>{ALERT_INTERVAL}초</dd>'
         f'<dt>급증 기준</dt><dd>5분간 {ALERT_SPIKE:,}건 이상 (0이면 끔)</dd><dt>로그 공간 기준</dt><dd>{ALERT_DISK_PERCENT}% 이상</dd>'
         '</dl><p class="muted">WAF 중단, 서비스 응답 이상, 로그 수집 중단, 공격·속도 제한 급증, 개인정보 유출 의심(허니토큰 1건부터), 로그 공간 부족을 알립니다. '
         '값은 <code>.env</code>의 <code>ALERT_*</code>로 바꿉니다.</p></section></div>'
@@ -1863,7 +1884,7 @@ class Handler(BaseHTTPRequestHandler):
         script = ""
         if urlsplit(self.path).path in ("/admin-ips", "/admin-ips/history", "/admin-ips/blocked"):
             script = f"; script-src 'sha256-{IP_DIALOG_HASH}'"
-        if urlsplit(self.path).path in ("/agent", "/agent/report", "/agent/preview", "/agent/harness"):
+        if urlsplit(self.path).path in ("/agent", "/agent/report", "/agent/preview", "/agent/harness", "/alerts/channels"):
             script = f"; script-src 'sha256-{AGENT_HASH}'"
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" + script)
@@ -1921,6 +1942,7 @@ class Handler(BaseHTTPRequestHandler):
             record_access(user, "export", f"{'속도 제한' if kind == 'limited' else '탐지 기록'} {days}일")
             return self.send_body(200, data, "text/csv; charset=utf-8", filename=name)
         pages = {"/": lambda: dashboard(query), "/reports": lambda: reports(query), "/alerts": alerts_page,
+                 "/alerts/channels": lambda: channel_page(self.token(), query),
                  "/map": lambda: map_page(query), "/agent/preview": lambda: agent_page(self.token(), query, show_input=True),
                  "/agent/report": lambda: agent_page(self.token(), dict(query, task="report")),
                  "/agent": lambda: agent_page(self.token(), query), "/agent/history": lambda: agent_history(query),
@@ -1949,7 +1971,7 @@ class Handler(BaseHTTPRequestHandler):
             if session:
                 record_access(session[1], "logout")
             return self.redirect("/login", cookie="")
-        if path in ("/admin-ips", "/agent", "/agent/harness"):
+        if path in ("/alerts/channels", "/admin-ips", "/agent", "/agent/harness"):
             return self.post_settings(path)
         if path != "/login":
             return self.send_html(404, page("없음", "<main><h1>찾을 수 없습니다.</h1></main>"))
@@ -2005,6 +2027,12 @@ class Handler(BaseHTTPRequestHandler):
         form = {k: v[0] for k, v in values.items()}
         if not hmac.compare_digest(form.get("csrf", "").encode(), csrf_token(self.token()).encode()):
             return self.send_html(403, page("오류", f'<main><h1>요청을 확인할 수 없습니다.</h1><p><a href="{path}">돌아가기</a></p></main>', user))
+        if path == "/alerts/channels":
+            try:
+                result = webhooks.change(sys.modules[__name__], form, user)
+            except ValueError as error:
+                return self.send_html(400, page(*channel_page(self.token(), {}, str(error)), user=user))
+            return self.redirect(link(path, saved=result))
         if path == "/agent/harness":
             draft = None
             try:

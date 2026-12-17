@@ -195,7 +195,7 @@ ssh -N -L 18090:127.0.0.1:18090 user@waf-server
 ```
 
 - 국가 표시에는 `scripts/update_geoip.sh`가 내려받는 DB-IP Lite 국가 CSV(CC BY 4.0)를 사용합니다.
-- 알림은 기본적으로 화면에만 기록됩니다. `ALERT_WEBHOOK_URL`을 지정하면 Slack·Discord·카카오워크에는 텍스트를, Teams Workflows에는 Adaptive Card를 보냅니다.
+- 기본은 화면 기록입니다. **알림 → [알림 채널](docs/admin.md#알림-채널)**에서 Slack, Discord, Teams Workflows, Google Chat을 함께 연결할 수 있습니다. 기존 `ALERT_WEBHOOK_URL`은 독립적으로 유지하며 카카오워크 등 텍스트 웹훅도 지원합니다.
 - 세 번째 줄은 클라우드 보관에만 필요합니다. 에이전트 일정은 관리 서버가 실행합니다.
 
 ## 로그 저장소
