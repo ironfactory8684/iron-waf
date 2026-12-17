@@ -1,0 +1,13 @@
+# A named error_page preserves method, URI and request body.
+proxy_pass_request_headers off;
+proxy_set_header Host policy;
+proxy_set_header X-Client $remote_addr;
+proxy_set_header X-Agent $http_user_agent;
+proxy_set_header Content-Type $content_type;
+proxy_set_header Content-Encoding $http_content_encoding;
+proxy_method POST;
+proxy_http_version 1.0;
+proxy_pass http://unix:/var/log/waf/policy.sock:;
+proxy_intercept_errors on;
+error_page 418 = @policy_origin;
+proxy_read_timeout 5s;

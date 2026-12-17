@@ -1,0 +1,12 @@
+# Append after compose.admin.yaml. Unix socket shared only by admin and waf.
+services:
+  waf:
+    volumes:
+      - ./nginx/policy.conf.template:/etc/nginx/templates/includes/proxy_backend.conf.template:ro
+      - ./nginx/proxy_backend.conf.template:/etc/nginx/templates/includes/origin.conf.template:ro
+      - ./nginx/policy-origin.conf:/etc/nginx/policy/origin.conf:ro
+  admin:
+    environment:
+      POLICY_SOCKET: /audit/policy.sock
+    volumes:
+      - ${ASN_DIR:-./geoip}:/asn:ro

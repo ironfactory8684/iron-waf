@@ -87,4 +87,5 @@ server {
         }
         include includes/proxy_backend.conf;
     }
+    include /etc/nginx/policy/*.conf;
 }

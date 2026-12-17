@@ -31,9 +31,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 if __package__:
-    from . import agent, webhooks
+    from . import agent, policy, webhooks
 else:
-    import agent, webhooks
+    import agent, policy, webhooks
 
 env = os.environ.get
 AUDIT_LOG = env("AUDIT_LOG", "/audit/audit.log")
@@ -80,7 +80,7 @@ SENSITIVE_NAME = re.compile(
     re.I)
 # The lookbehinds start each match only at the head of a run: without them a 16 KB path costs quadratic time.
 PII = [
-    (re.compile(r"\b\d{6}-?[1-4]\d{6}\b"), "[주민번호]"),
+    (policy.RRN, "[주민번호]"),
     (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+"), "[이메일]"),
     (re.compile(r"\b01\d[-. ]?\d{3,4}[-. ]?\d{4}\b"), "[전화번호]"),
     (re.compile(r"(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]+"), "[토큰]"),
@@ -100,7 +100,7 @@ FAMILIES = [("10110", "관리자 경로 접근"), ("10100", "스캐너 탐색"),
 COUNTRY_NAMES = {"KR": "대한민국", "US": "미국", "CN": "중국", "JP": "일본", "RU": "러시아", "DE": "독일", "NL": "네덜란드",
                  "SG": "싱가포르", "HK": "홍콩", "VN": "베트남", "IN": "인도", "GB": "영국", "FR": "프랑스", "BR": "브라질",
                  "TW": "대만", "-": "사설·내부망", "": "알 수 없음"}
-ALERT_TITLES = {"waf_down": "WAF 중단", "service_down": "서비스 응답 이상", "pipeline": "로그 수집 중단",
+ALERT_TITLES = {"policy": "사용자 정책", "waf_down": "WAF 중단", "service_down": "서비스 응답 이상", "pipeline": "로그 수집 중단",
                 "spike": "공격 급증", "leak": "개인정보 유출 의심", "limit_spike": "속도 제한 급증", "audit_full": "로그 공간 부족"}
 ACTIONS = {"webhook": "알림 채널 설정", "login": "로그인", "login_failed": "로그인 실패", "locked": "로그인 잠금", "logout": "로그아웃", "export": "내보내기",
            "agent_save": "에이전트 설정", "agent_run": "에이전트 수동 실행",
@@ -158,7 +158,7 @@ with open(os.path.join(os.path.dirname(__file__), "world.json"), encoding="utf-8
     WORLD = json.load(world_file)
 
 
-def load_geo(path):
+def load_geo(path, asn=False):
     """Load a sorted 'start_ip,end_ip,country' range CSV (DB-IP lite country format), plain or .gz."""
     tables = {4: (array("I"), array("I"), []), 6: ([], [], [])}
     opener = gzip.open if path.endswith(".gz") else open
@@ -166,7 +166,7 @@ def load_geo(path):
         for row in csv.reader(handle):
             try:
                 start, end = ipaddress.ip_address(row[0].strip()), ipaddress.ip_address(row[1].strip())
-                code = row[2].strip().upper()[:2]
+                code = str(int(row[2].strip().upper().removeprefix("AS"))) if asn else row[2].strip().upper()[:2]
             except (ValueError, IndexError):
                 continue  # Header or malformed line.
             starts, ends, codes = tables[start.version]
@@ -175,10 +175,13 @@ def load_geo(path):
             starts.append(int(start))
             ends.append(int(end))
             codes.append(sys.intern(code))
-    return tables
+            if asn:
+                name = row[3].strip()[:150] if len(row) > 3 else ""
+                policy.PROVIDERS.setdefault(codes[-1], name or "사업자 미상")
+    return tables if any(t[0] for t in tables.values()) else {}
 
 
-def country(ip):
+def country(ip, tables=None):
     """ISO code, '-' for private or reserved addresses, '' when unknown."""
     try:
         addr = ipaddress.ip_address(ip)
@@ -186,7 +189,7 @@ def country(ip):
         return ""
     if addr.version == 6 and addr.ipv4_mapped:
         addr = addr.ipv4_mapped
-    table = GEO.get(addr.version)
+    table = (GEO if tables is None else tables).get(addr.version)
     if table:
         value = int(addr)
         index = bisect.bisect_right(table[0], value) - 1
@@ -254,6 +257,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS admin_ips (ip TEXT PRIMARY KEY, until TEXT, note TEXT, user TEXT, ts INTEGER);
         """)
         agent.init_db(db)
+        policy.init(db)
         webhooks.init(db)
 
 
@@ -320,6 +324,8 @@ def store_audit(db, line):
         " VALUES (:uid, :ts, :ip, :country, :method, :host, :path, :status, :blocked, :rule, :message, :hits, :crs)", event)
     if cursor.rowcount:
         db.executemany("INSERT INTO hits VALUES (?, ?, ?)", [(cursor.lastrowid, h["rule"], h["message"]) for h in hits])
+        if policy.SOCKET and any(h["rule"].startswith(("91","92","93","94","10100","1012")) for h in hits):
+            policy.evaluate(sys.modules[__name__], db, event["ip"], policy.request_path(event["path"]), attack=True)
         archive(db, dict(event, type="waf", hits=json.loads(event["hits"])))
 
 
@@ -457,6 +463,8 @@ def alert_conditions():
 
 def check_alerts():
     global ALERTS
+    if policy.SOCKET:
+        policy.cleanup(sys.modules[__name__])
     found = alert_conditions()
     changes = [(kind, "발생", message) for kind, message in found.items() if kind not in ALERTS]
     changes += [(kind, "복구", ALERTS[kind]) for kind in ALERTS if kind not in found]
@@ -708,6 +716,9 @@ NAV = (
 
 STYLE += """
 .policy-tabs{gap:clamp(10px,3vw,24px);flex-wrap:wrap;white-space:nowrap}
+.policy-editor .filter{display:flex;flex-wrap:wrap;align-items:end;gap:14px;margin:16px 0}
+.policy-editor .frequency{display:flex;gap:12px;flex-wrap:wrap}
+.policy-editor input[type=checkbox]{width:auto}
 .ip-size,.ip-size label{display:flex;gap:6px;align-items:center}.section-heading:has(.ip-size){flex-wrap:wrap}
 .analysis-tools .period{margin:0}.analysis-tools .job-actions{font-size:14px}
 .analysis-status{display:flex;align-items:center;flex-wrap:wrap;gap:8px 18px;color:var(--muted);font-size:13px;margin:14px 0 18px}
@@ -723,6 +734,23 @@ STYLE += """
 #add form{display:grid;gap:16px}#add [hidden]{display:none}
 #add input,#add select{min-width:0;width:100%;font-size:14px}
 #add form>div{text-align:right}#open-add{white-space:nowrap}
+#edit{width:min(780px,95vw);max-height:90dvh;overflow:auto;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--text);padding:0 22px 12px}
+#edit::backdrop{background:#0f1b3280;backdrop-filter:blur(3px)}
+#edit .section-heading{position:sticky;top:0;background:var(--panel);padding:16px 0;z-index:2;border-bottom:1px solid var(--line)}
+#edit h2{font-size:19px}#edit [hidden]{display:none!important}#edit [role=alert]{color:var(--danger)}
+#edit .inputs,#edit .picked,#edit .choices{display:flex;flex-wrap:wrap;align-items:end;gap:8px}
+#edit .choices{max-height:144px;overflow:auto;margin:8px 0}
+#edit .picked button{color:var(--accent);border-color:var(--accent)}
+#edit fieldset{margin:10px 0;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--bg);min-width:0}
+#edit legend{font-weight:600}#edit label{flex:1;min-width:120px}
+#edit input,#edit select,#edit .literal,#edit .comparison{min-width:0;width:100%;max-width:100%;font-size:14px}
+#edit .literal,#edit .comparison{flex:2 1 180px}
+#edit .picker{margin-top:10px}#edit .picker button{font-size:13px;text-align:left;overflow-wrap:anywhere}
+#edit .filter:last-child{position:sticky;bottom:0;background:var(--panel);padding:14px 0;border-top:1px solid var(--line);margin-bottom:0;align-items:center}
+#edit label:has([type=checkbox]){display:flex;align-items:center;gap:6px;flex:0 0 auto;min-width:0}
+#edit input[type=checkbox]{width:16px;height:16px;min-height:0}
+#edit .remove{color:var(--danger)}
+@media(max-width:560px){#edit{padding:0 12px 8px}#edit .filter:last-child{position:static}}
 """
 
 
@@ -732,7 +760,7 @@ def icon(path):
 
 
 def sidebar(title, user):
-    current = {"이벤트 상세": "이벤트 기록", "알림 기록": "알림",
+    current = {"사용자 정책": "정책", "이벤트 상세": "이벤트 기록", "알림 기록": "알림",
                "실행 결과": "운영 에이전트", "작업 미리보기": "운영 에이전트", "스킬과 하네스": "운영 에이전트",
                "관리자 경로 차단 기록": "허용 IP", "허용 IP 변경 이력": "허용 IP"}.get(title, title)
     items = []
@@ -889,12 +917,43 @@ def filter_form(action, params):
             f'<a href="{action}">초기화</a></form>')
 
 
+def asn_link(ip):
+    code = country(ip,policy.ASN)
+    if not code.isdecimal():
+        return "ASN 미확인"
+    return f'<a href="/policies?asn={code}" title="ASN 정책 추가">{e(policy.provider(code))} ＋</a>'
+
+
+def country_policy(code):
+    if not code or not re.fullmatch("[A-Z]{2}",code) or code=="ZZ":
+        return ""
+    return f'<a class="button" href="/policies?country={code}">국가 정책 ＋</a>'
+
+
+def asn_ranking(db, clause, args):
+    totals={}
+    if policy.ASN:
+        for ip,count,blocked in db.execute(f"SELECT e.ip,COUNT(*),SUM(e.blocked) FROM events e WHERE {clause} GROUP BY e.ip",args):
+            code=country(ip,policy.ASN)
+            if code.isdecimal():
+                hits,denied=totals.get(code,(0,0))
+                totals[code]=(hits+count,denied+blocked)
+    rows="".join(f'<tr><td>{e(policy.provider(code))}</td><td>{hits:,}</td><td>{denied:,}</td>'
+                 f'<td>{denied/hits:.1%}</td><td><a href="/policies?asn={code}">정책 추가</a></td></tr>'
+                 for code,(hits,denied) in sorted(totals.items(),key=lambda item:-item[1][0])[:20])
+    note="현재 ASN 데이터로 분류할 수 있는 탐지 기록이 없습니다." if policy.ASN else "ASN 데이터베이스를 연결하세요."
+    return ('<section class="card"><h2>네트워크별 탐지 순위 · 상위 20개 ASN</h2><div class="scroll"><table>'
+            '<thead><tr><th>ASN · 사업자</th><th>탐지</th><th>차단</th><th>차단률</th><th>관리</th></tr></thead>'
+            f'<tbody>{rows or f"<tr><td colspan=5>{note}</td></tr>"}</tbody></table></div>'
+            '<small class="muted">현재 ASN DB 기준 · IP Geolocation by DB-IP (CC BY 4.0)</small></section>')
+
+
 def event_table(events, params):
     rows = "".join(
         f'<tr><td class="nowrap"><a href="/events/{r["id"]}">{fmt_time(r["ts"])}</a></td>'
         f'<td><span class="tag {"blocked" if r["blocked"] else "detected"}">{"차단" if r["blocked"] else "탐지"}</span></td>'
         f'<td class="nowrap"><a href="{e(link(**dict(params, ip=r["ip"])))}">{e(r["ip"])}</a>'
-        f'<div class="muted">{e(country_label(r["country"]))}</div></td>'
+        f'<div class="muted">{e(country_label(r["country"]))} · <a href="{e(link("/policies",ip=r["ip"]))}#edit">IP 정책</a></div><div>{asn_link(r["ip"])}</div></td>'
         f'<td>{e(r["method"])} {e(r["path"])}</td><td class="nowrap">{e(r["status"])}</td>'
         f'<td><a href="{e(link(**dict(params, rule=r["rule"])))}">{e(r["rule"])}</a> <span class="muted">{e(r["message"])}</span></td></tr>'
         for r in events)
@@ -913,13 +972,21 @@ def country_counts(db, clause, args):
                       "GROUP BY e.country ORDER BY c DESC, e.country", args).fetchall()
 
 
-def country_map(rows, params, compact=False):
+def country_map(rows, params, compact=False, editing=False):
     """Country-level aggregates only. Every link uses the same filters as its count."""
     located = {r[0]: (r[1], r[2]) for r in rows if r[0] in WORLD and len(r[0]) == 2}
     mapped = sum(count for count, _ in located.values())
     unmapped = sum(r[1] for r in rows) - mapped
     shapes, points = [], []
     for code, (_, x, y, path) in WORLD.items():
+        if editing and re.fullmatch("[A-Z]{2}", code) and code != "ZZ":
+            title = e(country_label(code) + " 정책 추가")
+            anchor = f'<a href="/policies?country={code}" aria-label="{title}"><title>{title}</title>'
+            if path:
+                shapes.append(f'{anchor}<path d="{path}"/></a>')
+            elif x and y:
+                points.append((0, f'{anchor}<circle cx="{x}" cy="{y}" r="2"/></a>'))
+            continue
         if code not in located:
             if path:
                 shapes.append(f'<path d="{path}"/>')
@@ -937,6 +1004,9 @@ def country_map(rows, params, compact=False):
     legend = "".join(f'<span><i class="tone{idx}"></i>{label}</span>'
                      for idx, label in enumerate(("1–9", "10–99", "100–999", "1,000건 이상"), 1))
     action = f'<a href="{e(link("/map", **params))}">지도 크게 보기 →</a>' if compact else ""
+    if not compact:
+        action = (f'<a class="button" href="{e(link("/map",**params))}">탐지 지도 보기</a>' if editing else
+                  f'<a class="button" href="{e(link("/map",mode="policy",**params))}">지도에서 국가 정책 추가</a>')
     hint = ""
     if not GEO and not mapped:
         hint = "국가 CSV가 없습니다. 설치 후 새로 수집한 요청부터 국가를 판별합니다."
@@ -944,6 +1014,9 @@ def country_map(rows, params, compact=False):
         hint = "선택한 조건에 해당하는 탐지 기록이 없습니다."
     elif not mapped:
         hint = "선택한 기록에 지도에 표시할 수 있는 국가가 없습니다."
+    if editing:
+        hint = ""
+        legend = "국가를 클릭하면 정책 편집기가 열립니다."
     message = f'<p class="geo-note">{hint}</p>' if hint else ""
     credit = f' · {e(GEOIP_ATTRIBUTION)}' if GEO else ""
     return (f'<section class="card geo"><div class="section-heading"><h2>출발 국가 지도</h2>{action}</div>'
@@ -958,18 +1031,21 @@ def map_page(query):
     clause, args, params, _ = event_filter(query)
     with connect() as db:
         rows = country_counts(db, clause, args)
+        networks = asn_ranking(db,clause,args)
     ranked = ""
     for code, count, blocked in rows:
         href = e(link("/events", **dict(params, country=code or "?")))
         ranked += (f'<tr><td><a href="{href}">{e(country_label(code))}</a></td><td class="num">{count:,}</td>'
-                   f'<td class="num">{blocked:,}</td><td class="num">{blocked / count:.1%}</td></tr>')
+                   f'<td class="num">{blocked:,}</td><td class="num">{blocked / count:.1%}</td><td>{country_policy(code)}</td></tr>')
+    description = ("국가를 선택해 정책 편집기를 엽니다. 저장 전까지는 적용되지 않습니다." if query.get("mode") == "policy"
+                   else "국가나 표의 이름을 선택하면 같은 조건의 이벤트가 열립니다. 출발 IP 기준이며 실제 사용자의 위치와 다를 수 있습니다.")
     return "출발 국가 지도", (
         '<main><h1>출발 국가 지도</h1>'
-        '<p class="muted">국가나 표의 이름을 선택하면 같은 조건의 이벤트가 열립니다. 출발 IP 기준이며 실제 사용자의 위치와 다를 수 있습니다.</p>'
-        + filter_form("/map", params) + country_map(rows, params)
+        f'<p class="muted">{description}</p>'
+        + filter_form("/map", params) + country_map(rows, params, editing=query.get("mode")=="policy") + networks
         + '<section class="card"><h2>국가별 탐지와 차단</h2><table><thead><tr><th>국가·지역</th>'
-        '<th class="num">탐지</th><th class="num">차단</th><th class="num">차단률</th></tr></thead>'
-        f'<tbody>{ranked or "<tr><td colspan=4 class=muted>기록 없음</td></tr>"}</tbody></table>'
+        '<th class="num">탐지</th><th class="num">차단</th><th class="num">차단률</th><th>관리</th></tr></thead>'
+        f'<tbody>{ranked or "<tr><td colspan=5 class=muted>기록 없음</td></tr>"}</tbody></table>'
         '<p class="muted">사설·내부망, 국가 미확인, 지도에 없는 지역은 표에만 집계합니다. 차단은 탐지 건수에 포함됩니다.</p></section></main>')
 
 
@@ -1240,7 +1316,7 @@ def event_page(event_id):
     state = f'<span class="tag {"blocked" if row["blocked"] else "detected"}">{"차단" if row["blocked"] else "탐지(통과)"}</span>'
     body = (f'<main><p><a href="/">← 대시보드</a></p><h1>이벤트 상세</h1><section class="card" style="margin-bottom:12px"><dl>'
             f'<dt>시각(KST)</dt><dd>{fmt_time(row["ts"], True)}</dd><dt>결과</dt><dd>{state} 응답 {e(row["status"])}</dd>'
-            f'<dt>출발 IP</dt><dd>{e(row["ip"])} <span class="muted">{e(country_label(row["country"]))}</span></dd><dt>Host</dt><dd>{e(row["host"])}</dd>'
+            f'<dt>출발 IP</dt><dd>{e(row["ip"])} <span class="muted">{e(country_label(row["country"]))}</span> {country_policy(row["country"])}</dd><dt>ASN · 사업자</dt><dd>{asn_link(row["ip"])}</dd><dt>Host</dt><dd>{e(row["host"])}</dd>'
             f'<dt>요청</dt><dd>{e(row["method"])} {e(row["path"])}</dd><dt>공격 유형</dt><dd>{e(family(row["rule"]))}</dd>'
             f'<dt>이벤트 ID</dt><dd>{e(row["uid"])}</dd><dt>룰셋</dt><dd>{e(row["crs"])}</dd></dl></section>'
             '<section class="card"><h2>걸린 규칙</h2><div class="scroll"><table><thead><tr><th>규칙</th><th>심각도</th><th>설명</th><th>일치 내용(민감정보 마스킹)</th></tr></thead>'
@@ -1659,7 +1735,7 @@ def rules_page():
     destination = {"local": "서버만", "ncp": "서버 + 네이버 클라우드", "aws": "서버 + AWS S3",
                    "s3": "서버 + S3 호환", "legacy": "서버 + S3 (기존 설정)"}.get(provider, "설정 오류")
     archive_text = f"{ARCHIVE_DAYS}일, 하루 최대 {ARCHIVE_DAY_BYTES // 1048576} MB" if ARCHIVE_DAYS else "끔"
-    body = (f'<main><h1>정책</h1>{banners()}<div class="grid"><section class="card"><h2>적용 상태</h2><dl>'
+    body = (f'{policy.page_header("summary")}{banners()}<div class="grid"><section class="card"><h2>적용 상태</h2><dl>'
             f'<dt>동작 모드</dt><dd><span class="tag {"ok" if mode == "On" else "detected"}">{"차단" if mode == "On" else "탐지"}</span> <code>{e(mode)}</code></dd>'
             f'<dt>룰셋</dt><dd>{e(crs)}</dd><dt>요청 전체 상한</dt><dd>{e(env("REQUEST_BODY_LIMIT", "-"))} bytes</dd>'
             f'<dt>파일 외 본문 상한</dt><dd>{e(env("REQUEST_BODY_NOFILES_LIMIT", "-"))} bytes</dd>'
@@ -1667,9 +1743,9 @@ def rules_page():
             f'<dt>저장 대상 설정</dt><dd>{destination if ARCHIVE_DAYS else "장기 보관 꺼짐"}</dd>'
             f'<dt>장기 보관(파일)</dt><dd>{archive_text}' + (f' · 상한 초과로 버린 기록 {dropped:,}건' if dropped else "") + '</dd>'
             '<dt>속도 제한</dt><dd><code>.env</code>의 <code>RATE_LIMIT_*</code>, <code>CONN_LIMIT_PER_IP</code></dd></dl></section>'
-            '<section class="card"><h2>변경 방법</h2><p class="muted" style="margin-top:0">모드와 규칙은 화면에서 바꿀 수 없고 서버에서 변경합니다. 화면에서는 <a href="/admin-ips">허용 IP</a>와 <a href="/agent">운영 에이전트</a>를 설정합니다. 클라우드 동기화 결과는 서버의 archive-sync.log에서 확인하세요.</p>'
+            '<section class="card"><h2>변경 방법</h2><p class="muted" style="margin-top:0">사용자 정책은 <a href="/policies">정책 목록</a>에서 추가하고 수정합니다. 기본 동작 모드와 CRS 예외는 서버에서 변경합니다. 화면에서는 <a href="/admin-ips">허용 IP</a>와 <a href="/agent">운영 에이전트</a>를 설정합니다. 클라우드 동기화 결과는 서버의 archive-sync.log에서 확인하세요.</p>'
             '<p>모드는 <code>.env</code>의 <code>MODSEC_RULE_ENGINE</code>, 예외 규칙은 <code>rules/before-crs.conf</code>를 수정한 뒤 컨테이너를 재생성합니다. '
-            '규칙 변경 이력은 Git 기록으로 관리하고, 정상 요청과 공격 요청을 모두 다시 검증합니다.</p></section></div>'
+            'CRS 예외 변경 이력은 Git 기록으로 관리하고, 정상 요청과 공격 요청을 모두 다시 검증합니다.</p></section></div>'
             f'<section class="card" style="margin-bottom:12px"><h2>예외 규칙 (rules/before-crs.conf)</h2><pre>{e(rules)}</pre></section>'
             '<section class="card"><h2>지금까지 걸린 규칙</h2><div class="scroll"><table><thead><tr><th>규칙</th><th>설명</th><th class="num">건수</th></tr></thead>'
             f'<tbody>{rows or "<tr><td colspan=3 class=muted>기록 없음</td></tr>"}</tbody></table></div></section></main>')
@@ -1881,7 +1957,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        script = ""
+        script = f"; script-src 'sha256-{policy.SCRIPT_HASH}'; connect-src 'self'" if urlsplit(self.path).path == "/policies" else ""
         if urlsplit(self.path).path in ("/admin-ips", "/admin-ips/history", "/admin-ips/blocked"):
             script = f"; script-src 'sha256-{IP_DIALOG_HASH}'"
         if urlsplit(self.path).path in ("/agent", "/agent/report", "/agent/preview", "/agent/harness", "/alerts/channels"):
@@ -1927,6 +2003,8 @@ class Handler(BaseHTTPRequestHandler):
         if not user:
             return self.redirect("/login")
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if url.path == "/policies/asn":
+            return self.send_body(200, json.dumps(policy.lookup(query.get("q",""))), "application/json")
         download = re.fullmatch(r"/agent/([0-9]{1,18})\.txt", url.path)
         if download:
             with connect() as db:
@@ -1948,6 +2026,7 @@ class Handler(BaseHTTPRequestHandler):
                  "/agent": lambda: agent_page(self.token(), query), "/agent/history": lambda: agent_history(query),
                  "/agent/harness": lambda: harness_page(self.token(), query),
                  "/access": lambda: access_page(query), "/rules": rules_page,
+                 "/policies": lambda: policy.page(sys.modules[__name__],self.token(),query),
                  "/admin-ips": lambda: admin_ips_page(self.token(), prefill=query.get("ip", "")[:64], query=query),
                  "/events": lambda: events_page(query), "/alerts/history": lambda: alerts_history_page(query),
                  "/admin-ips/history": lambda: admin_ips_page(self.token(), query=dict(query, tab="history")), "/admin-ips/blocked": lambda: admin_ips_page(self.token(), query=dict(query, tab="blocked"))}
@@ -1971,7 +2050,7 @@ class Handler(BaseHTTPRequestHandler):
             if session:
                 record_access(session[1], "logout")
             return self.redirect("/login", cookie="")
-        if path in ("/alerts/channels", "/admin-ips", "/agent", "/agent/harness"):
+        if path in ("/alerts/channels", "/policies", "/admin-ips", "/agent", "/agent/harness"):
             return self.post_settings(path)
         if path != "/login":
             return self.send_html(404, page("없음", "<main><h1>찾을 수 없습니다.</h1></main>"))
@@ -2033,6 +2112,14 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 return self.send_html(400, page(*channel_page(self.token(), {}, str(error)), user=user))
             return self.redirect(link(path, saved=result))
+        if path == "/policies":
+            release = form.get("cmd") == "release"
+            try:
+                policy.change(sys.modules[__name__], form, user)
+            except ValueError as error:
+                result = policy.page(sys.modules[__name__], self.token(), {"tab":"bans"} if release else {}, form, str(error))
+                return self.send_html(400, page(*result, user=user))
+            return self.redirect("/policies?tab=bans" if release else "/policies")
         if path == "/agent/harness":
             draft = None
             try:
@@ -2099,7 +2186,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def newest_geo_file():
     try:
-        names = [n for n in os.listdir(GEOIP_DIR) if n.endswith((".csv", ".csv.gz"))]
+        names = [n for n in os.listdir(GEOIP_DIR) if not n.startswith("asn.") and n.endswith((".csv", ".csv.gz"))]
     except OSError:
         return None
     paths = [os.path.join(GEOIP_DIR, n) for n in names]
@@ -2131,6 +2218,8 @@ def main():
     if geo_file:
         try:
             GEO = load_geo(geo_file)
+            if not GEO:
+                raise ValueError("no country ranges")
             print(f"country ranges loaded from {os.path.basename(geo_file)}: "
                   f"{len(GEO[4][0]):,} IPv4, {len(GEO[6][0]):,} IPv6", flush=True)
         except (OSError, ValueError, EOFError) as error:
@@ -2138,6 +2227,11 @@ def main():
     if ARCHIVE_DAYS:
         os.makedirs(ARCHIVE_DIR, exist_ok=True)
     init_db()
+    for path in ("/asn/asn.csv.gz", "/asn/asn.csv"):
+        if policy.SOCKET and os.path.isfile(path):
+            policy.ASN = load_geo(path, asn=True)
+            break
+    policy.start(sys.modules[__name__])
     threading.Thread(target=ingest_forever, daemon=True).start()
     threading.Thread(target=alert_forever, daemon=True).start()
     threading.Thread(target=agent.run_forever, args=(connect, RULES_FILE, CUSTOM_FILE), daemon=True).start()

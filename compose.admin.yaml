@@ -67,6 +67,8 @@ services:
     volumes:
       - ./admin/app.py:/app/app.py:ro
       - ./admin/webhooks.py:/app/webhooks.py:ro
+      - ./admin/policy.py:/app/policy.py:ro
+      - ./admin/policy.js:/app/policy.js:ro
       - ./admin/agent.py:/app/agent.py:ro
       - ./admin/skills.py:/app/skills.py:ro
       - ./admin/world.json:/app/world.json:ro

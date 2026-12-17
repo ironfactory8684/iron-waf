@@ -334,7 +334,7 @@ def admin_checks(base_env, output):
                ADMIN_USERS=users, ADMIN_ROTATE_BYTES="1", GEOIP_DIR=str(ROOT / "tests" / "geoip"),
                ALERT_WEBHOOK_URL="http://origin:8000/hook", ALERT_INTERVAL="2", ALERT_SPIKE_EVENTS="3")
     compose = ["docker", "compose", "--env-file", "/dev/null", "-p", project, "-f", "compose.yaml",
-               "-f", "compose.demo.yaml", "-f", "compose.admin.yaml"]
+               "-f", "compose.demo.yaml", "-f", "compose.admin.yaml", "-f", "compose.policy.yaml"]
 
     def dc(*args):
         result = subprocess.run(compose + list(args), cwd=ROOT, env=env, text=True,
@@ -417,6 +417,32 @@ def admin_checks(base_env, output):
         check("HttpOnly" in set_cookie and "SameSite=Strict" in set_cookie, "Admin: session cookie protected")
         csp = ui("/", cookie=cookie)[1]["Content-Security-Policy"]
         check("default-src 'none'" in csp and "script" not in csp, "Admin: CSP forbids scripts")
+
+        def save_policy(**changes):
+            fields = dict(csrf=admin.csrf_token(cookie), cmd="save", id=0, name="fixture", enabled=1,
+                          priority=20, kind="body", path="/fixture", op="contains", value="demo-match", action="block")
+            fields.update(changes)
+            return ui("/policies", "POST", urlencode(fields), cookie)[0]
+
+        status, headers, markup = ui("/policies?country=KR", cookie=cookie)
+        check(status == 200 and 'data-open="1"' in markup and 'name="value" value="KR"' in markup
+              and admin.policy.SCRIPT_HASH in headers["Content-Security-Policy"], "Policies: country dialog and script hash")
+        check(ui("/policies/asn?q=test")[0] == 303, "Policies: ASN search requires login")
+        check(save_policy(path="/combo", kind="agent", value="WAF-Test", kind1="query", op1="contains",
+                          value1="sample", logic="AND") == 303 and send("/combo")[0] == 200
+              and send("/combo?q=sample")[0] == 403, "Policies: compound conditions on live requests")
+        check(save_policy(csrf="wrong") == 403, "Policies: reject invalid CSRF")
+        check(save_policy() == 303 and attack("/fixture", '{"k":"demo-match"}') == 403
+              and attack("/fixture", '{"k":"ok"}') == 200, "Policies: inspect request body before origin")
+        check(save_policy(kind="rate", action="ban", limit=2, window=60, duration=300) == 303
+              and send("/fixture")[0] == 200 and send("/fixture")[0] == 403
+              and send("/other")[0] == 403, "Policies: temporary ban crosses paths")
+        active = ui("/policies?tab=bans", cookie=cookie)[2]
+        release = re.search('<form method="post" action="/policies">(.*?)해제</button>', active)[1]
+        fields = dict(re.findall('name="(.*?)" value="(.*?)"', release))
+        check(ui("/policies", "POST", urlencode(fields), cookie)[0] == 303
+              and send("/other")[0] == 200, "Policies: manual release")
+        check(any("정책 #" in h for h in hooks("정책 #")), "Policies: webhook delivery")
 
         check(attack("/a<img/src=x>?" + urlencode({"q": "<script>alert(1)</script>"})) == 403, "Admin fixture: path XSS blocked")
         check(attack("/search?" + urlencode({"q": "hong@example.com 010-1234-5678 <script>alert(2)</script>"})) == 403,

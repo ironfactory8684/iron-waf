@@ -17,7 +17,9 @@ entry=$(python3 admin/app.py hash "${2:?관리자 아이디를 지정하세요.}
 # noclobber protects the file if another installer finished while the operator was typing.
 set -C
 {
-    echo "COMPOSE_FILE=compose.yaml:compose.$1.yaml:compose.admin.yaml"
+    files="compose.yaml:compose.$1.yaml:compose.admin.yaml"
+    if [ "$1" = demo ]; then files="$files:compose.policy.yaml"; fi
+    echo "COMPOSE_FILE=$files"
     if [ "$1" = demo ]; then
         echo 'COMPOSE_PROJECT_NAME=iron-waf-preview'
         echo 'BACKEND=http://origin:8000'
