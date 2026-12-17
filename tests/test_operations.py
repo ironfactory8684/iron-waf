@@ -463,6 +463,69 @@ class AgentTests(unittest.TestCase):
         self.assertIn("실패", app.agent_run_page(2)[1])
         self.assertFalse(self.run_worker())
 
+    def test_agent_main_dashboards(self):
+        self.enter(patch.object(app, "SESSIONS", {"demo": (time.time()+60, "alice")}))
+        cookie = "waf_admin=demo"
+        self.assertEqual(request("/agent/report")[0], 303)
+        with app.connect() as db:
+            db.executemany("INSERT INTO agent_runs(task,target,days,requested_by,created,state,result) "
+                           "VALUES (?, 'model', 7, 'alice', ?, ?, ?)", [
+                               ("review", self.now, "done", "review-only"),
+                               ("report", self.now, "done", "<b>report-only</b>"),
+                               ("report", self.now+1, "running", "")])
+            db.execute("INSERT INTO events(ts,blocked,rule,ip) VALUES (?,1,'942100','192.0.2.1')", (self.now-2*86400,))
+        jobs = self.query("SELECT * FROM agent_jobs")
+        with patch.object(time, "time", return_value=self.now), patch.object(agent, "generate") as model:
+            review = request("/agent", cookie=cookie)[1]
+            self.assertIn("review-only", review)
+            self.assertNotIn("report-only", review)
+            report = request("/agent/report?days=7", cookie=cookie)[1]
+            self.assertIn("일별 탐지 및 차단 추이", report)
+            self.assertIn("SQL 주입", report)
+            self.assertNotIn("SQL 주입", request("/agent/report?days=1", cookie=cookie)[1])
+            self.assertIn("&lt;b&gt;report-only&lt;/b&gt;", report)
+            self.assertNotIn("review-only", report)
+            self.assertIn("실행 중", report)
+            self.assertIn('id="job-report" data-open="0"', report)
+            self.assertIn('id="agent-input" data-open="0"', report)
+            self.assertIn('value="7" selected', report)
+            self.assertIn('id="agent-input" data-open="1"', request("/agent/preview?task=report", cookie=cookie)[1])
+            model.assert_not_called()
+        self.assertEqual(jobs, self.query("SELECT * FROM agent_jobs"))
+        self.assertEqual(len(self.query("SELECT * FROM agent_runs")), 3)
+
+    def test_agent_tabs_and_dialogs(self):
+        self.enter(patch.object(app, "SESSIONS", {"demo": (time.time()+60, "alice")}))
+        cookie = "waf_admin=demo"
+        self.assertEqual(request("/agent/history")[0], 303)
+        jobs = request("/agent", cookie=cookie)[1]
+        self.assertIn(app.AGENT_HASH, jobs)
+        self.assertEqual(jobs.count('data-open="0"'), 2)
+        self.assertNotIn("요청 시각 (KST)", jobs)
+        skills = request("/agent/harness", cookie=cookie)[1]
+        self.assertIn('data-editor="skills-editor"', skills)
+        self.assertIn('data-open="0"', skills)
+        form = dict(self.form, csrf=app.csrf_token("demo"), action="save", target="invalid")
+        status, error = request("/agent", form, cookie)
+        self.assertEqual(status, 400)
+        self.assertIn('id="job-review" data-open="1"', error)
+        self.assertIn('value="daily" selected', error)
+        self.assertFalse(self.query("SELECT * FROM agent_runs"))
+        with app.connect() as db:
+            db.executemany("INSERT INTO agent_runs(task,target,days,requested_by,created,state) "
+                           "VALUES ('review','test',7,'alice',?,'done')", [(t,) for t in range(51)])
+        for size in (20,30,40,50):
+            url = f"/agent/history?size={size}"
+            status, html = request(url, cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertNotIn("<dialog", html)
+            self.assertIn(f"/agent/history?size={size}&amp;page=2", html)
+            self.assertEqual(html.count("<tr>"), size+1)
+            last = request(url+"&page=999", cookie=cookie)[1]
+            self.assertEqual(last.count("<tr>"), 51 % size+1)
+        detail = request("/agent/1?size=40&page=2", cookie=cookie)[1]
+        self.assertIn('href="/agent/history?size=40&amp;page=2"', detail)
+
     def test_admin_http_and_worker(self):
         self.enter(patch.object(app, "USERS", {"alice": app.hash_password("test-password")}))
         self.enter(patch.object(app, "SESSIONS", {}))

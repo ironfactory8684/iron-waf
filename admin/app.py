@@ -3,6 +3,7 @@
 
 Audit values are attacker-controlled: mask them before storing, escape them before rendering.
 """
+import base64
 import bisect
 import csv
 import getpass
@@ -762,6 +763,20 @@ NAV = (
 )
 
 
+STYLE += """
+.policy-tabs{gap:clamp(10px,3vw,24px);flex-wrap:wrap;white-space:nowrap}
+.ip-size,.ip-size label{display:flex;gap:6px;align-items:center}.section-heading:has(.ip-size){flex-wrap:wrap}
+.analysis-tools .period{margin:0}.analysis-tools .job-actions{font-size:14px}
+.analysis-status{display:flex;align-items:center;flex-wrap:wrap;gap:8px 18px;color:var(--muted);font-size:13px;margin:14px 0 18px}
+.analysis-status>a{margin-left:auto}.analysis-status .tag{white-space:normal;overflow-wrap:anywhere}
+.agent-dialog{width:min(510px,94vw);max-height:90dvh;padding:0 20px 20px;overflow:auto;border:1px solid var(--line);border-radius:14px;color:var(--text);background:var(--panel)}
+.agent-dialog::backdrop{background:#0f1b3280;backdrop-filter:blur(3px)}
+.agent-dialog .dialog-head{position:sticky;top:0;z-index:2;background:var(--panel);padding:16px 0;border-bottom:1px solid var(--line)}
+.agent-dialog [hidden]{display:none!important}.wide-editor{width:min(940px,95vw)}
+#harness-edit,#preview{scroll-margin-top:84px}.job dl{grid-template-columns:90px 1fr}
+"""
+
+
 def icon(path):
     return (f'<svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" '
             f'stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>')
@@ -1117,7 +1132,7 @@ def reports(query):
     body = (
         f'<main><h1>보고서</h1>{banners()}<form class="filter" method="get" action="/reports"><label>기간<select name="days">{options}</select></label>'
         f'<button class="primary">적용</button><a href="{e(link("/export.csv", days=days))}">탐지 기록 CSV</a>'
-        f'<a href="{e(link("/export.csv", days=days, type="limited"))}">속도 제한 CSV</a><a href="/agent">에이전트 보고서</a></form><div class="stats">'
+        f'<a href="{e(link("/export.csv", days=days, type="limited"))}">속도 제한 CSV</a><a href="/agent/report">에이전트 보고서</a></form><div class="stats">'
         + card(f"{total:,}", "탐지 요청") + card(f"{blocked:,}", "차단 요청") + card(f"{ips:,}", "출발 IP")
         + card(f"{len([c for c in places if c not in ('', '-')]):,}", "출발 국가")
         + card(f"{limited:,}", f"속도 제한 · 로그인 경로 {auth:,}건") + f'</div>{daily}<div class="grid">'
@@ -1227,11 +1242,41 @@ def event_page(event_id):
     return "이벤트 상세", body
 
 
+LIST_SIZES = ("20", "30", "40", "50")
+AGENT_DIALOG = """
+for (const opener of document.querySelectorAll('[data-editor]')) {
+    const dialog = document.getElementById(opener.dataset.editor);
+    const form = dialog.querySelector('form');
+    const frequency = form?.elements.frequency;
+    function update() {
+        if (!frequency) return;
+        form.elements.weekday.parentElement.hidden = frequency.value !== 'weekly';
+        form.elements.clock.parentElement.hidden = frequency.value === 'manual';
+    }
+    if (frequency) frequency.onchange = update;
+    update();
+    opener.onclick = () => dialog.showModal();
+    dialog.querySelector('[data-close]').onclick = () => dialog.close();
+    dialog.onclose = () => {
+        if (dialog.dataset.open === '1') location.replace(dialog.dataset.back || location.pathname);
+        else { form?.reset(); update(); }
+    };
+    if (dialog.dataset.open === '1') {
+        dialog.showModal();
+        const preview = dialog.querySelector('#preview');
+        if (preview) dialog.scrollTop = preview.offsetTop - 80;
+    }
+}
+"""
+AGENT_HASH = base64.b64encode(hashlib.sha256(AGENT_DIALOG.encode()).digest()).decode()
+AGENT_SCRIPT = f'<script type="text/javascript">{AGENT_DIALOG}</script>'
+
+
 def agent_tabs(active):
     links = "".join(
-        f'<a href="{url}"{" aria-current=true" if url == active else ""}>{label}</a>'
-        for url, label in (("/agent", "작업 및 실행 기록"), ("/agent/harness", "스킬과 하네스")))
-    return f'<nav class="agent-tabs" aria-label="운영 에이전트">{links}</nav>'
+        f'<a href="{url}"{" aria-current=page" if url == active else ""}>{label}</a>'
+        for url, label in (("/agent", "규칙 점검"), ("/agent/report", "운영 보고서"), ("/agent/harness", "스킬과 하네스"), ("/agent/history", "실행 기록")))
+    return f'<nav class="agent-tabs policy-tabs" aria-label="운영 에이전트">{links}</nav>'
 
 
 def skill_badges(selected):
@@ -1290,10 +1335,22 @@ def harness_page(session, query, *, draft=None, preview=None, error=""):
         output = (f'<section id="preview"><h2>{agent.TASKS[preview]} · 최근 {days}일 · 저장 전 미리보기</h2>'
                   '<p>아래는 미리보기 버튼을 누른 시점의 내용입니다. 수정 후에는 미리보기를 다시 눌러 주세요.</p>'
                   f'{skill_badges(plan["skills"])}{instruction_details(plan, evidence, draft=True)}'
-                  '<a href="#edit">입력란으로 돌아가기</a></section>')
+                  '<a href="#harness-edit">입력란으로 돌아가기</a></section>')
+    displayed = config if query.get("defaults") == "1" else saved
+    summary = "".join(
+        f'<section class="card"><h2>{title}</h2>{skill_badges(displayed[task]["skills"])}'
+        f'<p class="muted">작업 지침</p><pre>{e(displayed[task]["note"] or "지정하지 않음")}</pre></section>'
+        for task,title in agent.TASKS.items())
+    opened = bool(error or preview or query.get("defaults") == "1")
     return "스킬과 하네스", (
-        f'<main class="harness"><h1>운영 에이전트</h1>{agent_tabs("/agent/harness")}{note}'
-        f'<form id="edit" method="post" action="/agent/harness"><input type="hidden" name="csrf" value="{csrf_token(session)}">'
+        f'<main class="harness"><h1>운영 에이전트</h1>{agent_tabs("/agent/harness")}{"" if opened else note}'
+        f'<section class="card"><div class="section-heading"><h2>공통 운영 규약 · v{saved["revision"]}</h2>'
+        '<button type="button" class="primary" data-editor="skills-editor">스킬과 규약 편집</button></div>'
+        f'<pre>{e(displayed["common"] or "지정하지 않음")}</pre><p class="muted">{targets}</p></section>'
+        f'<div class="grid jobs">{summary}</div>'
+        f'<dialog class="agent-dialog wide-editor" id="skills-editor" data-open="{int(opened)}" aria-labelledby="skills-heading">'
+        '<div class="section-heading dialog-head"><h2 id="skills-heading">스킬과 규약 편집</h2><button type="button" data-close>닫기 ×</button></div>'
+        f'{note if opened else ""}<form id="harness-edit" method="post" action="/agent/harness"><input type="hidden" name="csrf" value="{csrf_token(session)}">'
         f'<input type="hidden" name="revision" value="{config["revision"]}">'
         '<section class="card"><div class="section-heading"><h2>하네스 · 공통 운영 규약</h2>'
         f'<span class="muted">{"기본 설정" if not config["revision"] else "설정 v" + str(config["revision"])}</span></div>'
@@ -1309,27 +1366,92 @@ def harness_page(session, query, *, draft=None, preview=None, error=""):
         '<button class="primary" name="action" value="save">스킬과 하네스 저장</button></div></div>'
         '<p class="muted">미리보기는 저장된 집계 기간을 사용하며 모델을 호출하지 않습니다. 저장하면 기존 예약에도 적용됩니다. '
         '대기·실행 중인 작업은 기존 설정을 유지합니다. 에이전트는 규칙이나 허용 IP를 수정할 수 없습니다.</p></form>'
-        f'{output}</main>')
+        f'{output}</dialog>{AGENT_SCRIPT}</main>')
+
+
+AGENT_PATHS = {"review": "/agent", "report": "/agent/report"}
 
 
 def agent_preview(query):
-    """Use the worker's input builder. Read only, no schedule mutation or model call."""
+    return agent_page("", query, show_input=True)
+
+
+def report_panels(db, data, days, now):
+    # These local breakdowns are not appended to the model input.
+    period = (now - days * 86400, now)
+    totals = {}
+    for rule, n in db.execute("SELECT rule,COUNT(*) FROM events WHERE ts BETWEEN ? AND ? GROUP BY rule", period):
+        key = family(rule or "")
+        totals[key] = totals.get(key, 0) + n
+    ranked = rank_table("공격 유형별 탐지", "대표 규칙 기준", sorted(totals.items(), key=lambda r: -r[1])[:8], None, {})
+    daily = data.get("daily")
+    if daily is None:
+        daily = db.execute("SELECT date(ts,'unixepoch','+9 hours') day, COUNT(*) detections, SUM(blocked) blocked "
+                           "FROM events WHERE ts BETWEEN ? AND ? GROUP BY day", period)
+    points = {row["day"]: row for row in daily}
+    start = datetime.fromtimestamp(period[0], KST).date()
+    labels = [(start + timedelta(days=i)).isoformat() for i in range(days + 1)]
+    chart = trend_chart("일별 탐지 및 차단 추이 (KST)", [d[5:] for d in labels], [
+        (label, style, [points[d][key] if d in points else 0 for d in labels])
+        for label,style,key in (("탐지","s1","detections"),("차단","s2","blocked"))])
+    return f'<div class="grid jobs">{chart}{ranked}</div>'
+
+
+def agent_result(task, last, done):
+    title = "최근 AI 점검 결과" if task == "review" else "최근 AI 보고서"
+    if done:
+        when = fmt_time(done["created"], True)
+        excerpt = done["result"][:650] + ("…" if len(done["result"]) > 650 else "")
+        result = (f'<a href="/agent/{done["id"]}">전체 보기 →</a></div>'
+                  f'<p class="muted">{when} 요청 · {done["days"]}일 집계 · {e(done["target"])} · 조회 기간과 별도</p>'
+                  f'<pre>{e(excerpt)}</pre>')
+    else:
+        result = '</div><p class="muted">아직 완료된 분석이 없습니다. 설정 및 실행에서 모델을 선택해 실행하세요.</p>'
+    status = ""
+    if last:
+        state = last["state"]
+        style = {"done":"ok","failed":"blocked"}.get(state,"detected")
+        status = (f'<a href="/agent/{last["id"]}">최근 실행 {fmt_time(last["created"], True)}</a> '
+                  f'<span class="tag {style}">{agent.STATES[state]}</span>')
+    return status, f'<section class="card evidence"><div class="section-heading"><h2>{title}</h2>{result}</section>'
+
+
+def agent_page(session, query, error="", draft=None, show_input=False):
+    if "page" in query and not error and not show_input and "task" not in query:
+        return agent_history(query)
     task = choice(query, "task", agent.TASKS, "review")
+    base = AGENT_PATHS[task]
+    now = int(time.time())
+    choices = agent.models()
     with connect() as db:
         db.execute("BEGIN")
-        plan = agent.build_plan(agent.harness(db), task)
-        configured = db.execute("SELECT days FROM agent_jobs WHERE task=?", (task,)).fetchone()[0]
-        days = int(choice(query, "days", ("1", "7", "30"), str(configured)))
-        evidence = agent.snapshot(db, task, days, int(time.time()), RULES_FILE, CUSTOM_FILE, plan["skills"])
-    data = json.loads(evidence)
-    controls = "".join(f'<a class="button" href="{e(link("/agent/preview", task=task, days=n))}"'
+        config = agent.harness(db)
+        plan = agent.build_plan(config, task)
+        job = db.execute("SELECT * FROM agent_jobs WHERE task=?", (task,)).fetchone()
+        days = int(choice(query, "days", ("1", "7", "30"), str(job["days"])))
+        evidence = agent.snapshot(db, task, days, now, RULES_FILE, CUSTOM_FILE, plan["skills"])
+        data = json.loads(evidence)
+        last = db.execute("SELECT id,state,created FROM agent_runs WHERE task=? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
+        done = db.execute("SELECT id,created,days,target,result FROM agent_runs WHERE task=? AND state='done' ORDER BY id DESC LIMIT 1",
+                          (task,)).fetchone()
+        panels = report_panels(db, data, days, now) if task == "report" else ""
+    controls = "".join(f'<a class="button" href="{base}?days={n}"'
                        f'{" aria-current=true" if n == days else ""}>최근 {n}일</a>' for n in (1, 7, 30))
+    ratio = f'{data["blocked"]/data["detections"]:.1%}' if data["detections"] else "—"
     stats = (card(f'{data["detections"]:,}', "탐지 요청") + card(f'{data["blocked"]:,}', "차단 요청")
-             + card(f'{data["unique_clients"]:,}', "출발 IP 수"))
+             + card(ratio, "탐지 대비 차단율") + card(f'{data["unique_clients"]:,}', "출발 IP 수"))
+    if task == "review" and "integrity" in plan["skills"]:
+        def rule_count(key, label):
+            source = data[key]
+            if source.get("unreadable"):
+                return card("—", label)
+            return card(f'{len(source["rules"]):,}' + ("+" if source["truncated"] else ""), label)
+        stats = (rule_count("local_custom", "커스텀 규칙") + rule_count("local_exclusions", "예외 파일 규칙")
+                 + card(f'{data["detections"]:,}', "탐지 요청") + card(f'{data["blocked"]:,}', "차단 요청"))
+    checks = []
     notes = []
     if "rate_limit_events" in data:
-        stats += card(f'{data["rate_limit_events"]:,}', "속도 제한")
-        notes.append(f'<p>속도 제한 중 로그인 경로 {data["login_rate_limit_events"]:,}건 · 시험 모드 {data["dry_run_events"]:,}건 '
+        notes.append(f'<p>속도 제한 {data["rate_limit_events"]:,}건 중 로그인 경로 {data["login_rate_limit_events"]:,}건 · 시험 모드 {data["dry_run_events"]:,}건 '
                      f'· 둘 다 해당 {data["login_dry_run_events"]:,}건</p>')
     if "first_half" in data:
         first, second = data["first_half"], data["second_half"]
@@ -1340,20 +1462,31 @@ def agent_preview(query):
                              for kind, r in data["alerts"].items())
         notes.append(f'<p><a href="/alerts">알림 이력</a> · {summary or "기간 내 발생·복구 기록 없음"}</p>')
     sections = ""
+    if data["blocked"]:
+        checks.append(f'<a href="/events?hours={days*24}&amp;state=blocked">차단된 요청 {data["blocked"]:,}건</a>에서 정상 요청이 포함됐는지 확인하세요.')
+    if data.get("alerts"):
+        for kind, alert in data["alerts"].items():
+            if alert["last_state"] == "발생":
+                checks.append(f'{e(ALERT_TITLES.get(kind,kind))} 알림의 복구 여부를 <a href="/alerts">알림 화면</a>에서 확인하세요.')
     if "local_custom" in data:
         scope = []
         for key, name in (("local_custom", "커스텀 규칙"), ("local_exclusions", "예외 규칙")):
             source = data[key]
             if source.get("unreadable"):
+                checks.append(f"{name} 파일의 경로와 읽기 권한을 확인하세요.")
                 scope.append(f'<dt>{name}</dt><dd class="error">파일을 읽을 수 없습니다.</dd>')
                 continue
             label = "규칙" if "integrity" in plan["skills"] else "예외를 가진 규칙"
             counts = f'{label} {len(source["rules"])}개'
             if "global_exclusion_count" in source:
                 counts += f' · 전역 제외·중지 지시문 {source["global_exclusion_count"]}개'
+            if source.get("global_exclusion_count"):
+                checks.append(f'{name}의 전역 제외·중지 지시문 {source["global_exclusion_count"]}개가 필요한 범위인지 검토하세요.')
             limit = " · 파일 일부만 집계" if source["truncated"] else ""
             scope.append(f'<dt>{name}</dt><dd>{counts}{limit}</dd>')
         if "duplicate_local_ids" in data:
+            if data["duplicate_local_ids"]:
+                checks.insert(0, "중복된 로컬 규칙 ID를 정책 화면에서 확인하세요.")
             duplicates = e(", ".join(data["duplicate_local_ids"]) or "없음")
             scope.append(f'<dt>중복 ID</dt><dd>{duplicates}</dd>')
         sections += (f'<section class="card evidence"><h2>로컬 규칙 점검 범위</h2><dl>{"".join(scope)}</dl>'
@@ -1367,99 +1500,119 @@ def agent_preview(query):
                      '<table><thead><tr><th>규칙 ID</th><th>분류</th><th class="num">탐지</th><th class="num">차단</th></tr></thead>'
                      f'<tbody>{rows or "<tr><td colspan=4 class=muted>이 기간에 적중한 규칙이 없습니다.</td></tr>"}</tbody></table>'
                      '<p class="muted">한 요청에 여러 규칙이 적중할 수 있습니다. 규칙 ID를 누르면 해당 이벤트를 볼 수 있습니다.</p></section>')
-    return "작업 미리보기", (
-        f'<main><p><a href="/agent">← 운영 에이전트</a></p><h1>{agent.TASKS[task]} · 입력 미리보기</h1>'
-        '<p class="muted">현재 자료를 서버에서만 집계합니다. 모델을 호출하거나 예약 설정을 변경하지 않습니다. 실제 실행 시 다시 집계합니다.</p>'
-        f'<div class="period">{controls}</div><div class="stats">{stats}</div>'
+    status, result = agent_result(task, last, done)
+    if not status:
+        status = "실행 기록 없음"
+    target = job["target"]
+    model = (f'<span class="tag ok">{e(target)}</span>' if target in choices else
+             '<span class="tag detected">모델 미선택</span>' if choices and not target else
+             '<span class="tag detected">모델 설정 필요</span>')
+    due = f'다음 예약 {fmt_time(job["next_run"], True)} KST' if job["next_run"] else "예약 없음"
+    note = ""
+    if error and not (draft and draft.get("task") == task):
+        note = f'<div class="banner danger" role="alert">{e(error)}</div>'
+    elif query.get("saved") in ("save","run"):
+        message = "설정을 저장하고 실행 대기열에 추가했습니다." if query["saved"] == "run" else "설정을 저장했습니다."
+        note = f'<div class="banner ok" role="status">{message}</div>'
+    items = "".join(f"<li>{text}</li>" for text in checks)
+    heading = "검토가 필요한 항목" if task=="review" else "운영 권고 사항"
+    advice = f'<section class="card evidence"><h2>{heading}</h2>'
+    advice += f'<ul>{items}</ul>' if items else '<p class="muted">현재 집계에서 추가로 확인할 항목이 없습니다.</p>'
+    advice += '<p class="muted">선택한 기간의 집계에 따른 자동 안내입니다.</p></section>'
+    insights = f'<section class="card evidence"><h2>주요 보안 이벤트</h2>{"".join(notes)}</section>' if notes else ""
+    summary = f'<div class="grid jobs">{advice}{result}</div>'
+    return "운영 에이전트", (
+        f'<main><h1>운영 에이전트</h1>{agent_tabs(base)}{note}'
+        f'<div class="section-heading analysis-tools"><div class="period">{controls}</div>'
+        '<div class="job-actions"><button type="button" data-editor="agent-input">입력 자료</button>'
+        f'<button type="button" class="primary" data-editor="job-{task}">설정 및 실행</button></div></div>'
+        f'<div class="analysis-status">{model}<span>{agent.FREQUENCIES[job["frequency"]]} · {due}</span><span>{status}</span>'
+        f'<a href="{base}?days={days}">새로고침</a></div>'
+        f'<div class="stats">{stats}</div>{panels}{summary}{sections}{insights}'
+        f'<dialog class="agent-dialog wide-editor" id="agent-input" data-open="{int(show_input)}" data-back="{base}?days={days}" aria-labelledby="input-title">'
+        f'<div class="section-heading dialog-head"><h2 id="input-title">{agent.TASKS[task]} · 입력 미리보기</h2><button type="button" data-close>닫기 ×</button></div>'
+        f'<p>최근 {days}일 · 현재 자료를 서버에서만 집계합니다. 모델을 호출하거나 예약 설정을 변경하지 않습니다. 실제 실행 시 다시 집계합니다.</p>'
         f'<section class="card evidence"><div class="section-heading"><h2>적용 스킬 · 하네스 v{plan["revision"]}</h2>'
-        f'<a href="/agent/harness">설정 변경 →</a></div>{skill_badges(plan["skills"])}{"".join(notes)}</section>'
-        f'{sections}{instruction_details(plan, evidence)}</main>')
+        f'<a href="/agent/harness">설정 변경 →</a></div>{skill_badges(plan["skills"])}</section>'
+        f'{instruction_details(plan, evidence)}</dialog>'
+        f'{agent_form(job, choices, csrf_token(session), config, days, draft, error)}{AGENT_SCRIPT}</main>')
 
 
-def agent_form(job, choices, csrf, config):
+def agent_form(job, choices, csrf, config, days, draft=None, error=""):
     task = job["task"]
+    editing = bool(draft and draft.get("task") == task)
+    values = dict(job)
+    if editing:
+        values.update({key:draft[key] for key in ("target","days","frequency","weekday","clock") if key in draft})
+    else:
+        values["days"] = days
 
     def select(key, title, options):
-        items = "".join(f'<option value="{e(v)}"{" selected" if v == job[key] else ""}>{e(label)}</option>'
+        items = "".join(f'<option value="{e(v)}"{" selected" if str(v) == str(values[key]) else ""}>{e(label)}</option>'
                         for v, label in options.items())
         return f'<label>{title}<select name="{key}">{items}</select></label>'
 
-    if task == "review":
-        description = "운영자가 우선 검토할 항목과 그 이유를 찾습니다."
-        output = "점검 범위와 관측 근거, 정책이나 이벤트에서 검증할 순서를 정리합니다."
-        example = "최근 7일 · 매주 월요일 08시"
-    else:
-        description = "기간 중 주요 수치와 운영자가 확인할 사항을 요약합니다."
-        output = "주요 수치와 변화, 운영자가 먼저 확인할 항목을 세 가지 이내로 정리합니다."
-        example = "최근 1일 · 매일 09시"
-    preview = e(link("/agent/preview", task=task, days=job["days"]))
-    status = (f'<span class="tag ok">예약 중</span> 다음 실행 {fmt_time(job["next_run"])}' if job["next_run"]
-              else '<span class="tag">예약 없음</span>')
     options = {"": "공급자와 모델 선택", **choices}
-    if job["target"] not in options:
-        options[""] = job["target"] + " (사용 불가)"
-        status = '<span class="tag blocked">모델 확인 필요</span> 새 모델을 선택하거나 수동 실행만으로 저장하세요.'
     disabled = "" if choices else " disabled"
+    notice = ""
+    if not choices:
+        notice = ('<div class="banner">연결된 모델이 없습니다. 서버의 <code>.env</code>에 공급자 키 또는 Ollama 주소와 '
+                  '<code>AGENT_*_MODELS</code>를 설정하세요. 입력 자료는 모델 없이 확인할 수 있습니다.</div>')
+    elif job["target"] not in options:
+        notice = '<div class="banner">기존 모델을 사용할 수 없습니다. 새 모델을 선택하세요.</div>'
+    if days != job["days"] and not editing:
+        notice += f'<p class="muted">저장하면 기존 집계 기간 {job["days"]}일을 현재 선택한 기간으로 변경합니다.</p>'
     return (
-        f'<section class="card job"><div class="section-heading"><h2>{agent.TASKS[task]}</h2>'
-        f'<a href="{preview}">입력 미리보기 →</a></div><p class="summary">{description}</p>'
-        f'{skill_badges(config[task]["skills"])}'
-        f'<div class="goal"><b>결과물</b>{output}<div class="muted">추천 일정 · {example}</div></div>'
-        f'<form method="post" action="/agent"><input type="hidden" name="csrf" value="{csrf}">'
+        f'<dialog class="agent-dialog job" id="job-{task}" data-open="{int(editing)}" data-back="{AGENT_PATHS[task]}" aria-labelledby="title-{task}">'
+        f'<div class="section-heading dialog-head"><h2 id="title-{task}">{agent.TASKS[task]} 설정</h2>'
+        '<button type="button" data-close>닫기 ×</button></div>'
+        + notice + (f'<div class="banner danger" role="alert">{e(error)}</div>' if editing else "")
+        + f'<form method="post" action="/agent"><input type="hidden" name="csrf" value="{csrf}">'
         f'<input type="hidden" name="task" value="{task}">'
         f'<input type="hidden" name="revision" value="{config["revision"]}">'
         + select("target", "공급자 · 모델", options)
         + '<div class="fields">' + select("days", "집계 기간", {d: f"최근 {d}일" for d in (1, 7, 30)})
         + select("frequency", "실행 주기", agent.FREQUENCIES)
         + select("weekday", "요일 (매주만 적용)", dict(enumerate("월화수목금토일")))
-        + f'<label>예약 시각 (KST)<input name="clock" required type="time" value="{e(job["clock"])}"></label></div>'
+        + f'<label>예약 시각 (KST)<input name="clock" required type="time" value="{e(values["clock"])}"></label></div>'
+        '<p class="muted">실행 시 선택한 모델에 집계 자료와 규약을 전송하며 비용이 발생할 수 있습니다.</p>'
         f'<div class="job-actions"><button name="action" value="save">설정 저장</button>'
         f'<button class="primary" name="action" value="run"{disabled}>저장 후 지금 실행</button></div></form>'
-        f'<div class="muted job-status">{status}</div></section>')
+        '</dialog>')
 
 
-def agent_page(session, query, error=""):
-    choices = agent.models()
-    number = min(page_number(query), agent.HISTORY)
+def agent_history(query):
+    size = int(choice(query, "size", LIST_SIZES, "20"))
     with connect() as db:
         db.execute("BEGIN")
-        config = agent.harness(db)
-        jobs = db.execute("SELECT * FROM agent_jobs ORDER BY task DESC").fetchall()
         total = db.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0]
+        number = min(page_number(query), max(1, (total + size - 1) // size))
         rows = db.execute("SELECT id,created,task,target,requested_by,days,state FROM agent_runs "
-                          "ORDER BY id DESC LIMIT ? OFFSET ?", (PREVIEW_ROWS, (number - 1) * PREVIEW_ROWS)).fetchall()
-    note = ""
-    if error:
-        note = f'<div class="banner danger" role="alert">{e(error)}</div>'
-    elif query.get("saved") in ("save", "run"):
-        message = "설정을 저장하고 실행 대기열에 추가했습니다." if query["saved"] == "run" else "설정을 저장했습니다."
-        note = f'<div class="banner ok" role="status">{message}</div>'
-    if not choices:
-        note += ('<div class="banner"><b>연결된 모델이 없습니다.</b> 서버의 <code>.env</code>에 OpenAI·Anthropic·Gemini 키 또는 Ollama 주소와 '
-                 '<code>AGENT_*_MODELS</code>를 설정하고 admin 컨테이너를 다시 만드세요.</div>')
-    forms = "".join(agent_form(job, choices, csrf_token(session), config) for job in jobs)
+                          "ORDER BY id DESC LIMIT ? OFFSET ?", (size, (number - 1) * size)).fetchall()
     history = ""
     for row in rows:
         style = {"done": "ok", "failed": "blocked"}.get(row["state"], "detected")
         issuer = "예약" if row["requested_by"] == "@schedule" else row["requested_by"]
         history += (f'<tr><td class="nowrap">{fmt_time(row["created"], True)}</td>'
-                    f'<td><a href="/agent/{row["id"]}">{agent.TASKS[row["task"]]} · {row["days"]}일</a></td>'
+                    f'<td><a href="/agent/{row["id"]}?size={size}&amp;page={number}">{agent.TASKS[row["task"]]} · {row["days"]}일</a></td>'
                     f'<td>{e(row["target"])}</td><td>{e(issuer)}</td>'
                     f'<td><span class="tag {style}">{agent.STATES[row["state"]]}</span></td></tr>')
+    note = '<div class="banner ok" role="status">설정을 저장하고 실행 대기열에 추가했습니다.</div>' if query.get("saved") == "run" else ""
+    sizes = "".join(f'<option value="{n}"{" selected" if int(n) == size else ""}>{n}개</option>' for n in LIST_SIZES)
     return "운영 에이전트", (
-        f'<main><h1>운영 에이전트</h1>{agent_tabs("/agent")}{note}'
-        f'<p><a href="/agent/harness">하네스 v{config["revision"]}</a> · 작업별 스킬과 규약을 확인한 뒤 실행 일정을 정하세요.</p>'
-        '<p class="muted">실행 시 집계와 선택한 스킬의 분석 자료, 입력한 규약을 모델에 전송합니다. 비용이 발생할 수 있습니다. '
-        '원문 로그는 전송하지 않으며 정책은 자동 변경되지 않습니다.</p>'
-        f'<div class="grid jobs">{forms}</div><section class="card"><h2>실행 기록 '
-        f'<span class="muted">· 최근 {agent.HISTORY}건</span></h2><div class="scroll"><table>'
-        '<thead><tr><th>요청 시각 (KST)</th><th>작업 · 결과 보기</th><th>모델</th><th>요청자</th><th>상태</th></tr></thead>'
+        f'<main><h1>운영 에이전트</h1>{agent_tabs("/agent/history")}{note}'
+        f'<section class="card"><div class="section-heading"><h2>실행 기록 · {total}건</h2>'
+        f'<form method="get" action="/agent/history" class="ip-size"><label>페이지당 <select name="size">{sizes}</select></label>'
+        f'<button>적용</button><a class="button" href="/agent/history?size={size}&amp;page={number}">새로고침</a></form></div>'
+        f'<p class="muted">최근 {agent.HISTORY}건을 보관합니다. 작업명을 누르면 결과와 입력 자료가 열립니다.</p>'
+        '<div class="scroll"><table><thead><tr><th>요청 시각 (KST)</th><th>작업 · 결과 보기</th><th>모델</th><th>요청자</th><th>상태</th></tr></thead>'
         f'<tbody>{history or "<tr><td colspan=5 class=muted>실행한 작업이 없습니다.</td></tr>"}</tbody></table></div>'
-        f'{pager("/agent", {}, "page", number, total, PREVIEW_ROWS)}<div class="more"><a href="/agent">새로고침</a></div>'
-        '</section></main>')
+        f'{pager("/agent/history", {"size":size}, "page", number, total, size)}</section></main>')
 
 
-def agent_run_page(run_id):
+def agent_run_page(run_id, query=None):
+    query = query or {}
+    back = e(link("/agent/history", size=choice(query, "size", LIST_SIZES, "20"), page=page_number(query)))
     with connect() as db:
         row = db.execute("SELECT * FROM agent_runs WHERE id=?", (run_id,)).fetchone()
     if not row:
@@ -1477,7 +1630,7 @@ def agent_run_page(run_id):
     if row["evidence"]:
         data += f'<details class="card"><summary>모델 입력 자료 보기</summary><pre>{e(row["evidence"])}</pre></details>'
     return "실행 결과", (
-        f'<main><p><a href="/agent">← 운영 에이전트</a></p><h1>{task} · {agent.STATES[row["state"]]}</h1>'
+        f'<main><p><a href="{back}">← 실행 기록</a></p><h1>{task} · {agent.STATES[row["state"]]}</h1>'
         f'<p class="muted">{fmt_time(row["created"], True)} KST · 최근 {row["days"]}일 · {e(row["target"])}</p>'
         f'<section class="card result">{content}</section>{download}{data}</main>')
 
@@ -1680,8 +1833,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        script = ""
+        if urlsplit(self.path).path in ("/agent", "/agent/report", "/agent/preview", "/agent/harness"):
+            script = f"; script-src 'sha256-{AGENT_HASH}'"
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" + script)
         if cookie is not None:
             self.send_header("Set-Cookie", f"waf_admin={cookie}; Path=/; HttpOnly; SameSite=Strict"
                              + ("" if cookie else "; Max-Age=0"))
@@ -1736,8 +1892,9 @@ class Handler(BaseHTTPRequestHandler):
             record_access(user, "export", f"{'속도 제한' if kind == 'limited' else '탐지 기록'} {days}일")
             return self.send_body(200, data, "text/csv; charset=utf-8", filename=name)
         pages = {"/": lambda: dashboard(query), "/reports": lambda: reports(query), "/alerts": alerts_page,
-                 "/map": lambda: map_page(query), "/agent/preview": lambda: agent_preview(query),
-                 "/agent": lambda: agent_page(self.token(), query),
+                 "/map": lambda: map_page(query), "/agent/preview": lambda: agent_page(self.token(), query, show_input=True),
+                 "/agent/report": lambda: agent_page(self.token(), dict(query, task="report")),
+                 "/agent": lambda: agent_page(self.token(), query), "/agent/history": lambda: agent_history(query),
                  "/agent/harness": lambda: harness_page(self.token(), query),
                  "/access": lambda: access_page(query), "/rules": rules_page,
                  "/admin-ips": lambda: admin_ips_page(self.token(), prefill=query.get("ip", "")[:64]),
@@ -1746,8 +1903,7 @@ class Handler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/(events|agent)/([0-9]{1,18})", url.path)
         result = pages[url.path]() if url.path in pages else None
         if match:
-            detail = event_page if match[1] == "events" else agent_run_page
-            result = detail(int(match[2]))
+            result = event_page(int(match[2])) if match[1] == "events" else agent_run_page(int(match[2]), query)
         if result:
             return self.send_html(200, page(*result, user=user))
         self.send_html(404, page("없음", '<main><h1>찾을 수 없습니다.</h1><p><a href="/">대시보드로</a></p></main>', user))
@@ -1846,9 +2002,9 @@ class Handler(BaseHTTPRequestHandler):
                 with connect() as db:
                     agent.configure(db, form, user, int(time.time()))
             except ValueError as error:
-                return self.send_html(400, page(*agent_page(self.token(), {}, str(error)), user=user))
+                return self.send_html(400, page(*agent_page(self.token(), {"task": form.get("task","review")}, str(error), form), user=user))
             agent.WAKE.set()
-            return self.redirect(link("/agent", saved=form["action"]))
+            return self.redirect(link(AGENT_PATHS[form["task"]], saved=form["action"]))
         action = form.get("action", "add")
         try:
             if action == "import":
