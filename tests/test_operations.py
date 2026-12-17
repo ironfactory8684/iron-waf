@@ -526,6 +526,58 @@ class AgentTests(unittest.TestCase):
         detail = request("/agent/1?size=40&page=2", cookie=cookie)[1]
         self.assertIn('href="/agent/history?size=40&amp;page=2"', detail)
 
+    def test_admin_ip_tabs(self):
+        deployed = self.root / "ips.txt"
+        deployed.write_text("".join(f"203.0.113.{i}\n" for i in range(51)) +
+                            "# --- temporary\n198.51.100.50\n")
+        self.enter(patch.object(app, "ADMIN_IPS_FILE", str(deployed)))
+        self.enter(patch.object(app, "SESSIONS", {"demo": (time.time()+60, "alice")}))
+        with app.connect() as db:
+            for i in range(51):
+                db.execute("INSERT INTO admin_ips VALUES (?,NULL,'office','alice',1)", (f"198.51.100.{i}",))
+                db.execute("INSERT INTO access_log(ts,user,action,detail) VALUES(1,'alice','ip_add',?)", (str(i),))
+                db.execute("INSERT INTO events(id,ts,ip,country,path) VALUES(?,?,?,'KR','/admin')",
+                           (i+1, int(time.time()), f"192.0.2.{i}"))
+                db.execute("INSERT INTO hits VALUES(?,'10110','blocked')", (i+1,))
+        for tab, label in app.IP_TABS.items():
+            for size in (20,30,40,50):
+                url = f"/admin-ips?tab={tab}&size={size}"
+                status, html = request(url, cookie="waf_admin=demo")
+                self.assertEqual(status, 200)
+                self.assertIn(f'aria-current="page">{label}</a>', html)
+                self.assertEqual(html.count("<tr>"), size+1)
+                self.assertIn(f"tab={tab}&amp;size={size}&amp;page=2", html)
+                self.assertNotIn("회수·만료 반영 대기", html)
+                last = request(url+"&page=999", cookie="waf_admin=demo")[1]
+                self.assertEqual(last.count("<tr>"), 51 % size + 1)
+                self.assertIn("–51 / 총 51건", last)
+        self.assertIn("1–20 / 총 51건", request("/admin-ips?size=0", cookie="waf_admin=demo")[1])
+
+    def test_admin_ip_dialog(self):
+        self.enter(patch.object(app, "SESSIONS", {"demo": (time.time() + 60, "alice")}))
+        cookie = "waf_admin=demo"
+        status, html = request("/admin-ips", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn(app.IP_DIALOG_HASH, html)
+        self.assertIn('data-open="0"', html)
+        self.assertNotIn('name="lines"', html)
+        ip = "203.0.113.5"
+        prefill = request("/admin-ips?ip=" + ip, cookie=cookie)[1]
+        self.assertIn('data-open="1"', prefill)
+        self.assertIn(f'value="{ip}"', prefill)
+        form = dict(ip=ip, note="office", period="7", csrf=app.csrf_token("demo"))
+        self.assertEqual(request("/admin-ips", dict(form, action="import"), cookie)[0], 400)
+        self.assertEqual(app.active_admin_ips(), [])
+        status, html = request("/admin-ips", dict(form, ip="invalid"), cookie)
+        self.assertEqual(status, 400)
+        self.assertIn('data-open="1"', html)
+        self.assertIn('value="office"', html)
+        self.assertIn('value="7" selected', html)
+        self.assertEqual(request("/admin-ips", form, cookie)[0], 303)
+        self.assertEqual(app.active_admin_ips(), [ip])
+        self.assertEqual(request("/admin-ips", dict(form, action="remove"), cookie)[0], 303)
+        self.assertEqual(app.active_admin_ips(), [])
+
     def test_admin_http_and_worker(self):
         self.enter(patch.object(app, "USERS", {"alice": app.hash_password("test-password")}))
         self.enter(patch.object(app, "SESSIONS", {}))

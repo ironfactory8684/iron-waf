@@ -282,15 +282,6 @@ def unit_checks(admin, output):
         guarded = listed.read_text() == before
     check(guarded, "Admin IPs: an empty UI list changes nothing in UI-managed mode (no lockout)")
     (app / ".env").unlink()
-    imported = admin.parse_import("198.51.100.50 # 본사\n198.51.100.51# 지사\n\nallow 198.51.100.9; # x\ndeny all;\n198.51.100.50 # 중복\n")
-    check(imported == {"198.51.100.50": "본사", "198.51.100.51": "지사", "198.51.100.9": "x"},
-          "Admin IPs: import reads the plain and Nginx list formats, first memo wins on duplicates")
-    try:
-        admin.parse_import("198.51.100.50 # ok\n0.0.0.0/0 # wide\n")
-        refused = False
-    except ValueError:
-        refused = True
-    check(refused, "Admin IPs: import with a bad line refuses the whole paste")
     middle = admin.pager("/access", {"x": "1"}, "page", 2, 120)
     check("51–100 / 총 120건" in middle and "/access?x=1&amp;page=3" in middle and 'href="/access?x=1"' in middle
           and admin.pager("/access", {}, "page", 1, 50) == "", "Admin: pager shows the range, links both ways, hides for one page")
@@ -486,26 +477,27 @@ def admin_checks(base_env, output):
               and ui("/admin-ips", "POST", urlencode(dict(add, ip="198.51.100.42", period="7")), cookie=cookie)[0] == 303
               and allowed() == ["198.51.100.40", "198.51.100.42"] and "상시" in ui("/admin-ips", cookie=cookie)[2],
               "Admin IPs: permanent and preset-period entries added from the UI")
-        lines = "198.51.100.41 # 가져오기\nallow 198.51.100.40; # 중복\n"
-        check(ui("/admin-ips", "POST", urlencode({"csrf": csrf, "action": "import", "lines": "198.51.100.43\n0.0.0.0/0"}), cookie=cookie)[0] == 400
-              and ui("/admin-ips", "POST", urlencode({"csrf": csrf, "action": "import", "lines": lines}), cookie=cookie)[0] == 303
-              and allowed() == ["198.51.100.40", "198.51.100.41", "198.51.100.42"] and "허용 IP 가져오기" in ui("/admin-ips", cookie=cookie)[2],
-              "Admin IPs: bulk import is all-or-nothing, skips duplicates and shows in the change history")
-        check('value="198.51.100.99"' in ui("/admin-ips?ip=198.51.100.99", cookie=cookie)[2], "Admin IPs: allow link prefills the form")
+        markup = ui("/admin-ips", cookie=cookie)[2]
+        check('<dialog id="add"' in markup and 'data-open="0"' in markup and 'name="lines"' not in markup,
+              "Admin IPs: dialog initially closed, no import form")
+        check(ui("/admin-ips", "POST", urlencode(dict(add, action="import", ip="198.51.100.41")), cookie=cookie)[0] == 400
+              and allowed() == ["198.51.100.40", "198.51.100.42"], "Admin IPs: retired import action rejected")
+        prefilled = ui("/admin-ips?ip=198.51.100.99", cookie=cookie)[2]
+        check('value="198.51.100.99"' in prefilled and 'data-open="1"' in prefilled, "Admin IPs: allow link opens prefilled dialog")
         send("/admin")  # From the test host, which is not on the list: rule 10110 turns it away
         deadline, turned = time.monotonic() + 30, ""
         while time.monotonic() < deadline and 'href="/admin-ips?ip=' not in turned:
             time.sleep(1)
-            turned = ui("/admin-ips", cookie=cookie)[2].split("허용 추가")[0]
+            turned = ui("/admin-ips?tab=blocked", cookie=cookie)[2].split('<dialog id="add"')[0]
         check('href="/admin-ips?ip=' in turned and "/admin" in turned, "Admin IPs: recently turned-away admin access listed with an allow link")
-        for ip in ("198.51.100.40", "198.51.100.41", "198.51.100.42"):
+        for ip in ("198.51.100.40", "198.51.100.42"):
             ui("/admin-ips", "POST", urlencode({"ip": ip, "action": "remove", "csrf": csrf}), cookie=cookie)
         check(allowed() == [], "Admin IPs: test entries removed")
         check("허용 IP 추가" in ui("/access", cookie=cookie)[2] and "허용 IP 회수" in ui("/access", cookie=cookie)[2],
               "Admin IPs: changes recorded per user")
         access = ui("/access", cookie=cookie)[2]
         check("로그인 실패" in access and "mallory" in access and "alice" in access, "Admin: sign-ins and failures recorded per user")
-        check("<b>정상</b><span>검사·기록 경로" in wait_for(cookie, "<b>정상</b><span>검사·기록 경로"),
+        check("검사 경로 정상" in wait_for(cookie, "검사 경로 정상"),
               "Admin: canary proves inspection and audit logging end to end")
         check(any("공격 급증 발생" in h for h in hooks("공격 급증")), "Alert: attack spike posted to webhook")
         check("공격 급증" in ui("/alerts", cookie=cookie)[2], "Alert: spike shown on alerts page")

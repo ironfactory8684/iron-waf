@@ -532,27 +532,6 @@ def clean_note(text):
     return " ".join((text or "").split())[:80]
 
 
-def parse_import(text):
-    """Lines as a plain list or the host Nginx file has them: 'IP # memo' or 'allow IP; # memo'.
-    All or nothing: one bad line refuses the whole paste so nobody is half-imported."""
-    entries, bad = {}, []
-    for number, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#") or re.fullmatch(r"deny\s+all\s*;", line):
-            continue
-        address, _, memo = line.partition("#")
-        address = re.sub(r"^allow\s+", "", address.strip()).rstrip(";").strip()
-        try:
-            entries.setdefault(parse_admin_ip(address), clean_note(memo))
-        except ValueError:
-            bad.append(f"{number}행 {raw.strip()[:40]}")
-    if bad:
-        raise ValueError("가져오지 않았습니다. 형식을 확인하세요: " + ", ".join(bad[:5]) + (" 외" if len(bad) > 5 else ""))
-    if not entries:
-        raise ValueError("가져올 IP가 없습니다.")
-    return entries
-
-
 def active_admin_ips(notes=False):
     """Permanent addresses and dated ones still within their period, for scripts/admin_ip.py on the host."""
     with connect() as db:
@@ -774,6 +753,12 @@ STYLE += """
 .agent-dialog .dialog-head{position:sticky;top:0;z-index:2;background:var(--panel);padding:16px 0;border-bottom:1px solid var(--line)}
 .agent-dialog [hidden]{display:none!important}.wide-editor{width:min(940px,95vw)}
 #harness-edit,#preview{scroll-margin-top:84px}.job dl{grid-template-columns:90px 1fr}
+#add{width:min(420px,92vw);border:1px solid var(--line);border-radius:14px;padding:22px;background:var(--panel);color:var(--text)}
+#add::backdrop{background:#0f1b3280;backdrop-filter:blur(3px)}
+#add h2{font-size:19px;margin-bottom:18px}
+#add form{display:grid;gap:16px}#add [hidden]{display:none}
+#add input,#add select{min-width:0;width:100%;font-size:14px}
+#add form>div{text-align:right}#open-add{white-space:nowrap}
 """
 
 
@@ -1677,18 +1662,16 @@ TURNED_AWAY = ("FROM events e JOIN hits h ON h.event_id = e.id WHERE h.rule = '1
 IP_HISTORY = f"FROM access_log WHERE action IN ({','.join('?' * len(IP_ACTIONS))})"
 
 
-def turned_away(db, limit, offset=0):
-    args = (int(time.time()) - 86400, kst_today().isoformat())
-    total = db.execute(f"SELECT COUNT(DISTINCT e.ip) {TURNED_AWAY}", args).fetchone()[0]
-    rows = db.execute("SELECT e.ip, e.country, COUNT(*) AS n, MAX(e.ts) AS last, "
-                      f"(SELECT path FROM events WHERE ip = e.ip ORDER BY ts DESC LIMIT 1) AS path {TURNED_AWAY} "
-                      "GROUP BY e.ip ORDER BY last DESC LIMIT ? OFFSET ?", args + (limit, offset)).fetchall()
-    return total, rows
+IP_TABS = {"blocked": "24시간 경로 차단", "allowed": "허용 목록", "history": "최근 변경 이력", "deployed": "배포 목록"}
 
 
-def turned_table(rows):
+def ip_view(query):
+    return (choice(query, "tab", IP_TABS, "allowed"), int(choice(query, "size", LIST_SIZES, "20")))
+
+
+def turned_table(rows, size, number):
     body = "".join(
-        f'<tr><td class="nowrap"><a class="button" href="/admin-ips?{urlencode({"ip": r["ip"]})}#add">허용</a> {e(r["ip"])} '
+        f'<tr><td class="nowrap"><a class="button" href="{e(link("/admin-ips", ip=r["ip"], tab="blocked", size=size, page=number))}#add">허용</a> {e(r["ip"])} '
         f'<span class="muted">{e(country_label(r["country"]))}</span></td><td class="nowrap">{fmt_time(r["last"])}</td>'
         f'<td>{e(r["path"])}</td><td class="num">{r["n"]:,}</td></tr>' for r in rows)
     return ('<div class="scroll"><table><thead><tr><th>IP</th><th>마지막 시각</th><th>경로</th><th class="num">횟수</th></tr></thead>'
@@ -1702,32 +1685,41 @@ def ip_history_table(rows):
             f'<tbody>{body or "<tr><td colspan=4 class=muted>기록 없음</td></tr>"}</tbody></table></div>')
 
 
-def admin_ip_blocked_page(query):
-    number = page_number(query)
-    with connect() as db:
-        total, rows = turned_away(db, PAGE_SIZE, (number - 1) * PAGE_SIZE)
-    return "관리자 경로 차단 기록", ('<main><p><a href="/admin-ips">← 허용 IP</a></p><h1>최근 24시간 관리자 경로 차단</h1><section class="card">'
-                               + turned_table(rows) + pager("/admin-ips/blocked", {}, "page", number, total) + '</section></main>')
+IP_DIALOG = """
+const dialog = document.querySelector('#add');
+const form = dialog.querySelector('form');
+const period = form.elements.period;
+const until = form.elements.until;
+function showDate() {
+    until.disabled = period.value !== 'date';
+    until.required = !until.disabled;
+    until.parentElement.hidden = until.disabled;
+}
+period.onchange = showDate;
+showDate();
+document.querySelector('#open-add').onclick = () => dialog.showModal();
+document.querySelector('#close-add').onclick = () => dialog.close();
+dialog.onclose = () => {
+    if (dialog.dataset.open === '1') location.replace(dialog.dataset.back);
+    else { form.reset(); showDate(); }
+};
+if (dialog.dataset.open === '1') dialog.showModal();
+"""
+IP_DIALOG_HASH = base64.b64encode(hashlib.sha256(IP_DIALOG.encode()).digest()).decode()
 
 
-def admin_ip_history_page(query):
-    number = page_number(query)
-    with connect() as db:
-        total = db.execute(f"SELECT COUNT(*) {IP_HISTORY}", IP_ACTIONS).fetchone()[0]
-        rows = db.execute(f"SELECT * {IP_HISTORY} ORDER BY id DESC LIMIT ? OFFSET ?", IP_ACTIONS + (PAGE_SIZE, (number - 1) * PAGE_SIZE)).fetchall()
-    return "허용 IP 변경 이력", ('<main><p><a href="/admin-ips">← 허용 IP</a></p><h1>허용 IP 변경 이력</h1><section class="card">'
-                            + ip_history_table(rows) + pager("/admin-ips/history", {}, "page", number, total) + '</section></main>')
-
-
-def admin_ips_page(session, error="", prefill=""):
+def admin_ips_page(session, error="", prefill="", draft=None, query=None):
+    draft = draft or {}
+    period_choice = draft.get("period", "permanent")
     today = kst_today()
-    with connect() as db:
-        rows = db.execute("SELECT * FROM admin_ips WHERE until IS NULL OR until >= ? ORDER BY until IS NOT NULL, until, ip",
-                          (today.isoformat(),)).fetchall()
-        allowed = {r["ip"] for r in rows}
-        blocked_total, blocked = turned_away(db, PREVIEW_ROWS)
-        history_total = db.execute(f"SELECT COUNT(*) {IP_HISTORY}", IP_ACTIONS).fetchone()[0]
-        history = db.execute(f"SELECT * {IP_HISTORY} ORDER BY id DESC LIMIT ?", IP_ACTIONS + (PREVIEW_ROWS,)).fetchall()
+    query = query or {}
+    tab, size = ip_view(query)
+    requested = page_number(query)
+
+    def window(total):
+        number = min(requested, max(1, (total + size - 1) // size))
+        return number, (number - 1) * size
+
     fixed, applied, below = [], set(), False
     try:
         with open(ADMIN_IPS_FILE, encoding="utf-8") as handle:
@@ -1739,48 +1731,83 @@ def admin_ips_page(session, error="", prefill=""):
         readable = True
     except OSError:
         readable = False
-    csrf = f'<input type="hidden" name="csrf" value="{csrf_token(session)}">'
-    body = ""
-    for r in rows:
-        if r["until"]:
-            left = (date.fromisoformat(r["until"]) - today).days
-            period = f'{e(r["until"])}까지 <span class="muted">({"오늘까지" if not left else f"{left}일 남음"})</span>'
-        else:
-            period = '<span class="tag ok">상시</span>'
-        state = ('<span class="tag ok">적용됨</span>' if r["ip"] in applied or r["ip"] in fixed else '<span class="tag detected">적용 대기</span>') if readable else "확인 불가"
-        body += (f'<tr><td class="nowrap">{e(r["ip"])}</td><td>{e(r["note"])}</td><td class="nowrap">{period}</td>'
-                 f'<td class="nowrap">{e(r["user"])} <span class="muted">{fmt_time(r["ts"]) if r["ts"] else ""}</span></td><td class="nowrap">{state}</td>'
-                 f'<td><form method="post" action="/admin-ips">{csrf}<input type="hidden" name="action" value="remove">'
-                 f'<input type="hidden" name="ip" value="{e(r["ip"])}"><button>회수</button></form></td></tr>')
-    leaving = sorted(applied - allowed)
-    notes = f'<p class="muted">회수·만료 반영 대기: {e(", ".join(leaving))}</p>' if leaving else ""
+    if tab == "deployed":
+        total = len(fixed)
+        number, offset = window(total)
+        cells = "".join(f"<tr><td>{e(ip)}</td></tr>" for ip in fixed[offset:offset + size])
+        empty = "배포된 주소가 없습니다." if readable else "배포 목록 파일을 읽을 수 없습니다."
+        content = ('<p class="muted">서버 설정으로 허용된 읽기 전용 주소입니다.</p>'
+                   '<table><thead><tr><th>IP 또는 대역</th></tr></thead>'
+                   f'<tbody>{cells or f"<tr><td>{empty}</td></tr>"}</tbody></table>')
+    else:
+        with connect() as db:
+            db.execute("BEGIN")
+            if tab == "blocked":
+                args = (int(time.time()) - 86400, today.isoformat())
+                total = db.execute(f"SELECT COUNT(DISTINCT e.ip) {TURNED_AWAY}", args).fetchone()[0]
+                number, offset = window(total)
+                rows = db.execute(f"SELECT e.ip, e.country, COUNT(*) AS n, MAX(e.ts) AS last, e.path {TURNED_AWAY} "
+                                  "GROUP BY e.ip ORDER BY last DESC, e.ip LIMIT ? OFFSET ?", args + (size, offset)).fetchall()
+                content = ('<p class="muted">최근 24시간 동안 관리자 경로에서 차단된 주소입니다. 요청자를 확인한 뒤 허용하세요.</p>'
+                           + turned_table(rows, size, number))
+            elif tab == "history":
+                total = db.execute(f"SELECT COUNT(*) {IP_HISTORY}", IP_ACTIONS).fetchone()[0]
+                number, offset = window(total)
+                rows = db.execute(f"SELECT * {IP_HISTORY} ORDER BY id DESC LIMIT ? OFFSET ?", IP_ACTIONS + (size, offset)).fetchall()
+                content = ip_history_table(rows)
+            else:
+                active = "FROM admin_ips WHERE until IS NULL OR until >= ?"
+                args = (today.isoformat(),)
+                total = db.execute(f"SELECT COUNT(*) {active}", args).fetchone()[0]
+                number, offset = window(total)
+                rows = db.execute(f"SELECT * {active} ORDER BY until IS NOT NULL, until, ip LIMIT ? OFFSET ?",
+                                  args + (size, offset)).fetchall()
+                allowed = {r[0] for r in db.execute(f"SELECT ip {active}", args)} if applied else set()
+    params = {"tab": tab, "size": size}
+    back = e(link("/admin-ips", **params, page=number))
+    csrf = (f'<input type="hidden" name="csrf" value="{csrf_token(session)}">'
+            f'<input type="hidden" name="tab" value="{tab}"><input type="hidden" name="size" value="{size}">'
+            f'<input type="hidden" name="page" value="{number}">')
+    if tab == "allowed":
+        body = ""
+        for r in rows:
+            if r["until"]:
+                left = (date.fromisoformat(r["until"]) - today).days
+                period = f'{e(r["until"])}까지 <span class="muted">({"오늘까지" if not left else f"{left}일 남음"})</span>'
+            else:
+                period = '<span class="tag ok">상시</span>'
+            state = ('<span class="tag ok">적용됨</span>' if r["ip"] in applied or r["ip"] in fixed else '<span class="tag detected">적용 대기</span>') if readable else "확인 불가"
+            body += (f'<tr><td class="nowrap">{e(r["ip"])}</td><td>{e(r["note"])}</td><td class="nowrap">{period}</td>'
+                     f'<td class="nowrap">{e(r["user"])} <span class="muted">{fmt_time(r["ts"]) if r["ts"] else ""}</span></td><td class="nowrap">{state}</td>'
+                     f'<td><form method="post" action="/admin-ips">{csrf}<input type="hidden" name="action" value="remove">'
+                     f'<input type="hidden" name="ip" value="{e(r["ip"])}"><button>회수</button></form></td></tr>')
+        leaving = sorted(applied - allowed)
+        notes = f'<p class="muted">회수·만료 반영 대기: {e(", ".join(leaving))}</p>' if leaving else ""
+        content = ('<p class="muted">관리자 경로와 관리자 API에 접근할 수 있는 주소입니다. 추가·회수는 서버 동기화 후 적용되며 기한이 지난 항목은 자동으로 빠집니다.</p>'
+                   '<div class="scroll"><table><thead><tr><th>IP</th><th>누구·어디</th>'
+                   '<th>기간</th><th>추가</th><th>상태</th><th></th></tr></thead>'
+                   f'<tbody>{body or "<tr><td colspan=6 class=muted>허용된 주소가 없습니다.</td></tr>"}</tbody></table></div>{notes}')
+    tabs = "".join(f'<a href="{e(link("/admin-ips", tab=key, size=size))}"'
+                   + (' aria-current="page"' if key == tab else "") + f'>{label}</a>' for key, label in IP_TABS.items())
+    sizes = "".join(f'<option value="{n}"{" selected" if int(n) == size else ""}>{n}개</option>' for n in LIST_SIZES)
+    navigation = pager("/admin-ips", params, "page", number, total, size)
     alert = f'<div class="banner danger" role="alert">{e(error)}</div>' if error else ""
-    options = "".join(f'<option value="{k}"{" selected" if k == "permanent" else ""}>{v}</option>' for k, v in ADMIN_IP_PERIODS.items())
-    git_list = (f'<section class="card" style="margin-top:12px"><h2>배포 목록 (rules/admin-ips.txt 등)</h2><p class="muted" style="margin-top:0">'
-                '서버 설정에 따라 함께 허용되는 주소입니다. 여기서는 바꿀 수 없습니다.</p><table><tbody>'
-                + "".join(f"<tr><td>{e(ip)}</td></tr>" for ip in fixed) + '</tbody></table></section>') if fixed else ""
+    options = "".join(f'<option value="{k}"{" selected" if k == period_choice else ""}>{v}</option>' for k, v in ADMIN_IP_PERIODS.items())
     return "허용 IP", (
-        f'<main><h1>관리자 경로 허용 IP</h1>{alert}<p class="muted">여기 없는 주소는 <code>/admin</code>와 관리자 API가 403입니다(규칙 10110). '
-        '추가·회수는 서버가 1분 안에 WAF와 서버 Nginx에 함께 반영하고, 기한이 지난 항목은 자동으로 빠집니다.</p>'
-        '<section class="card" style="margin-bottom:12px"><h2>최근 24시간 관리자 경로 차단</h2>'
-        '<p class="muted" style="margin-top:0">목록 밖 주소가 관리자 화면에 접속한 기록입니다. 요청한 사람의 주소를 찾아 <b>허용</b>을 누르세요. 해외·낯선 주소는 허용하지 마세요.</p>'
-        + turned_table(blocked) + more("/admin-ips/blocked", "차단 기록 전체 보기", blocked_total) + '</section>'
-        f'<section class="card" id="add" style="margin-bottom:12px"><h2>허용 추가</h2><form class="filter" method="post" action="/admin-ips">{csrf}'
-        f'<label>IP 또는 대역(/24까지)<input name="ip" required value="{e(prefill)}" placeholder="203.0.113.5" autocomplete="off"></label>'
-        '<label>누구·어디<input name="note" required maxlength="80" placeholder="홍길동 재택" size="24"></label>'
+        '<main><div class="section-heading"><h1>관리자 경로 허용 IP</h1><button id="open-add" class="primary" type="button">＋ 허용 추가</button></div>'
+        f'<nav class="agent-tabs policy-tabs" aria-label="허용 IP 메뉴">{tabs}</nav>'
+        f'<section class="card"><div class="section-heading"><h2>{IP_TABS[tab]} · {total:,}건</h2>'
+        f'<form method="get" action="/admin-ips" class="ip-size"><input type="hidden" name="tab" value="{tab}">'
+        f'<label>페이지당 <select name="size">{sizes}</select></label><button>적용</button></form></div>'
+        f'{content}{navigation}</section>'
+        f'<dialog id="add" data-back="{back}" aria-labelledby="add-title" data-open="{int(bool(error or prefill))}">'
+        f'<h2 id="add-title">허용 추가</h2>{alert}<form method="post" action="/admin-ips">{csrf}'
+        f'<label>IP 또는 대역(/24까지)<input name="ip" required autofocus value="{e(prefill)}" placeholder="203.0.113.5" autocomplete="off"></label>'
+        f'<label>누구·어디<input name="note" required maxlength="80" value="{e(draft.get("note",""))}" placeholder="홍길동 재택"></label>'
         f'<label>기간<select name="period">{options}</select></label>'
-        f'<label>날짜 지정 시(그날 자정까지)<input type="date" name="until" min="{today}" max="{today + timedelta(days=ADMIN_IP_MAX_DAYS)}"></label>'
-        '<button class="primary">허용</button></form></section>'
-        f'<section class="card" style="margin-bottom:12px"><h2>허용 목록 {len(rows)}곳</h2><div class="scroll"><table><thead><tr><th>IP</th><th>누구·어디</th>'
-        '<th>기간</th><th>추가</th><th>상태</th><th></th></tr></thead>'
-        f'<tbody>{body or "<tr><td colspan=6 class=muted>허용된 주소가 없습니다.</td></tr>"}</tbody></table></div>{notes}</section>'
-        '<section class="card" style="margin-bottom:12px"><h2>최근 변경 이력</h2>'
-        + ip_history_table(history) + more("/admin-ips/history", "변경 이력 전체 보기", history_total) + '</section>'
-        f'<section class="card"><h2>한 번에 가져오기</h2><form method="post" action="/admin-ips">{csrf}<input type="hidden" name="action" value="import">'
-        '<p class="muted" style="margin-top:0">기존 목록을 옮길 때 씁니다. 한 줄에 <code>IP # 메모</code> 또는 <code>allow IP; # 메모</code>. '
-        '모두 상시로 들어가고, 이미 있는 주소는 건너뜁니다. 한 줄이라도 틀리면 아무것도 넣지 않습니다.</p>'
-        '<textarea name="lines" rows="6" style="width:100%" placeholder="203.0.113.5 # 홍길동 사무실"></textarea>'
-        f'<p><button>가져오기</button></p></form></section>{git_list}</main>')
+        f'<label>만료일 (해당 날짜까지 허용)<input type="date" name="until" value="{e(draft.get("until",""))}" min="{today}" max="{today + timedelta(days=ADMIN_IP_MAX_DAYS)}"></label>'
+        '<div><button id="close-add" type="button">취소</button> <button class="primary" type="submit">허용 추가</button></div></form></dialog>'
+        f'</main><script>{IP_DIALOG}</script>')
 
 
 def login_page(message=""):
@@ -1834,6 +1861,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         script = ""
+        if urlsplit(self.path).path in ("/admin-ips", "/admin-ips/history", "/admin-ips/blocked"):
+            script = f"; script-src 'sha256-{IP_DIALOG_HASH}'"
         if urlsplit(self.path).path in ("/agent", "/agent/report", "/agent/preview", "/agent/harness"):
             script = f"; script-src 'sha256-{AGENT_HASH}'"
         self.send_header("Content-Security-Policy",
@@ -1897,9 +1926,9 @@ class Handler(BaseHTTPRequestHandler):
                  "/agent": lambda: agent_page(self.token(), query), "/agent/history": lambda: agent_history(query),
                  "/agent/harness": lambda: harness_page(self.token(), query),
                  "/access": lambda: access_page(query), "/rules": rules_page,
-                 "/admin-ips": lambda: admin_ips_page(self.token(), prefill=query.get("ip", "")[:64]),
+                 "/admin-ips": lambda: admin_ips_page(self.token(), prefill=query.get("ip", "")[:64], query=query),
                  "/events": lambda: events_page(query), "/alerts/history": lambda: alerts_history_page(query),
-                 "/admin-ips/history": lambda: admin_ip_history_page(query), "/admin-ips/blocked": lambda: admin_ip_blocked_page(query)}
+                 "/admin-ips/history": lambda: admin_ips_page(self.token(), query=dict(query, tab="history")), "/admin-ips/blocked": lambda: admin_ips_page(self.token(), query=dict(query, tab="blocked"))}
         match = re.fullmatch(r"/(events|agent)/([0-9]{1,18})", url.path)
         result = pages[url.path]() if url.path in pages else None
         if match:
@@ -1970,7 +1999,6 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = -1
-        # 32 KiB: a pasted list with Korean memos is percent-encoded to roughly three times its length.
         if not 0 <= length <= 32768:
             return self.send_html(413, page("오류", "<main>요청이 너무 큽니다.</main>", user))
         values = parse_qs(self.rfile.read(length).decode("utf-8", "replace"), keep_blank_values=path == "/agent/harness")
@@ -2005,21 +2033,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_html(400, page(*agent_page(self.token(), {"task": form.get("task","review")}, str(error), form), user=user))
             agent.WAKE.set()
             return self.redirect(link(AGENT_PATHS[form["task"]], saved=form["action"]))
+        tab, size = ip_view(form)
         action = form.get("action", "add")
         try:
-            if action == "import":
-                entries = parse_import(form.get("lines", ""))
-                with connect() as db:
-                    added = [ip for ip, note in entries.items() if db.execute(
-                        "INSERT OR IGNORE INTO admin_ips VALUES (?, NULL, ?, ?, ?)", (ip, note, user, int(time.time()))).rowcount]
-                record_access(user, "ip_import", f"{len(added)}곳 상시 추가 (중복 {len(entries) - len(added)}곳 건너뜀)")
-                return self.redirect("/admin-ips")
+            if action not in ("add", "remove"):
+                raise ValueError("지원하지 않는 허용 IP 작업입니다.")
             ip = parse_admin_ip(form.get("ip", ""))
             if action == "remove":
                 with connect() as db:
                     db.execute("DELETE FROM admin_ips WHERE ip = ?", (ip,))
                 record_access(user, "ip_remove", ip)
-                return self.redirect("/admin-ips")
+                return self.redirect(link("/admin-ips", tab=tab, size=size, page=page_number(form)))
             note = clean_note(form.get("note"))
             if not note:
                 raise ValueError("누구·어디를 적어 주세요. 나중에 회수할 때 필요합니다.")
@@ -2041,8 +2065,8 @@ class Handler(BaseHTTPRequestHandler):
                            (ip, until.isoformat() if until else None, note, user, int(time.time())))
             record_access(user, "ip_add", f"{ip} {f'{until}까지' if until else '상시'} {note}")
         except ValueError as error:
-            return self.send_html(400, page(*admin_ips_page(self.token(), str(error), form.get("ip", "")), user=user))
-        self.redirect("/admin-ips")
+            return self.send_html(400, page(*admin_ips_page(self.token(), str(error), form.get("ip", ""), form, query=form), user=user))
+        self.redirect(link("/admin-ips", tab="allowed", size=size))
 
 
 def newest_geo_file():
