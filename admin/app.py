@@ -31,9 +31,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 if __package__:
-    from . import agent, policy, webhooks
+    from . import agent, policy, webhooks, reputation
 else:
-    import agent, policy, webhooks
+    import agent, policy, webhooks, reputation
 
 env = os.environ.get
 AUDIT_LOG = env("AUDIT_LOG", "/audit/audit.log")
@@ -92,7 +92,7 @@ HARNESS_SENSITIVE = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?i:(?:api[_-]?key|password|secret[_-]?key)\s*[:=]\s*\S+)")
 
 # First matching prefix wins; local rules before the CRS families.
-FAMILIES = [("10110", "관리자 경로 접근"), ("10100", "스캐너 탐색"), ("1012", "위험 파일 업로드"), ("1013", "개인정보 유출 의심"), ("10", "커스텀 규칙"), ("911", "허용되지 않은 메서드"),
+FAMILIES = [("1014", "IP Reputation"), ("10110", "관리자 경로 접근"), ("10100", "스캐너 탐색"), ("1012", "위험 파일 업로드"), ("1013", "개인정보 유출 의심"), ("10", "커스텀 규칙"), ("911", "허용되지 않은 메서드"),
             ("913", "스캐너·봇"), ("920", "프로토콜 위반"), ("921", "프로토콜 공격"), ("922", "멀티파트 공격"),
             ("930", "경로 탐색(LFI)"), ("931", "원격 파일 포함(RFI)"), ("932", "원격 명령 실행"), ("933", "PHP 주입"),
             ("934", "일반 공격(SSRF 등)"), ("941", "XSS"), ("942", "SQL 주입"), ("943", "세션 고정"), ("944", "Java 공격"),
@@ -100,7 +100,7 @@ FAMILIES = [("10110", "관리자 경로 접근"), ("10100", "스캐너 탐색"),
 COUNTRY_NAMES = {"KR": "대한민국", "US": "미국", "CN": "중국", "JP": "일본", "RU": "러시아", "DE": "독일", "NL": "네덜란드",
                  "SG": "싱가포르", "HK": "홍콩", "VN": "베트남", "IN": "인도", "GB": "영국", "FR": "프랑스", "BR": "브라질",
                  "TW": "대만", "-": "사설·내부망", "": "알 수 없음"}
-ALERT_TITLES = {"policy": "사용자 정책", "waf_down": "WAF 중단", "service_down": "서비스 응답 이상", "pipeline": "로그 수집 중단",
+ALERT_TITLES = {"reputation": "IP 평판 갱신 오류", "reputation_hit": "IP 평판 일치", "policy": "사용자 정책", "waf_down": "WAF 중단", "service_down": "서비스 응답 이상", "pipeline": "로그 수집 중단",
                 "spike": "공격 급증", "leak": "개인정보 유출 의심", "limit_spike": "속도 제한 급증", "audit_full": "로그 공간 부족"}
 ACTIONS = {"webhook": "알림 채널 설정", "login": "로그인", "login_failed": "로그인 실패", "locked": "로그인 잠금", "logout": "로그아웃", "export": "내보내기",
            "agent_save": "에이전트 설정", "agent_run": "에이전트 수동 실행",
@@ -258,6 +258,7 @@ def init_db():
         """)
         agent.init_db(db)
         policy.init(db)
+        reputation.ti.init(db)
         webhooks.init(db)
 
 
@@ -430,6 +431,15 @@ def alert_conditions():
             found["service_down"] = f"WAF를 거친 서비스 응답이 {service or '없음'}입니다. 프런트 서버를 확인하세요."
     window = now - SPIKE_WINDOW
     with connect() as db:
+        feed = db.execute("SELECT * FROM ti_source WHERE name='spamhaus'").fetchone()
+        if feed["revision"] != feed["applied"] and now - feed["changed"] > 300:
+            found["reputation"] = "평판 목록 적용이 지연됩니다. 호스트의 scripts/reputation.py 실행 기록을 확인하세요."
+        elif feed["mode"] != "off" and feed["error"]:
+            found["reputation"] = "Spamhaus DROP 수집 실패. IP Reputation 화면에서 오류를 확인하세요."
+        matches = db.execute("""SELECT count(*) FROM hits h JOIN events e ON e.id=h.event_id
+                                WHERE h.rule IN ('10141','10142') AND e.ts>=?""", (window,)).fetchone()[0]
+        if matches:
+            found["reputation_hit"] = f"최근 5분 Spamhaus DROP 일치 {matches}건"
         canary, last_ingest = meta(db, "canary_seen"), meta(db, "last_ingest")
         total, blocked = db.execute("SELECT COUNT(*), COALESCE(SUM(blocked), 0) FROM events WHERE ts >= ?", (window,)).fetchone()
         top = db.execute("SELECT rule, COUNT(*) c FROM events WHERE ts >= ? GROUP BY rule ORDER BY c DESC LIMIT 1", (window,)).fetchone()
@@ -707,6 +717,7 @@ NAV = (
         ("/agent", "운영 에이전트", "에이전트", "M12 3V7M9 3H15M5 7H19Q21 7 21 9V18Q21 20 19 20H5Q3 20 3 18V9Q3 7 5 7ZM8 12V15M16 12V15"),
     )),
     ("관리", (
+        ("/reputation", "IP Reputation", "평판", "M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6Z M12 7V13 M12 15V17"),
         ("/rules", "정책", "정책", "M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6ZM8 12L11 15L16 9"),
         ("/admin-ips", "허용 IP", "허용 IP", "M13 8A4 4 0 1 1 5 8A4 4 0 1 1 13 8M2 21V19Q2 15 9 15Q13 15 14 17M15 11L18 14L22 9"),
         ("/access", "접속 기록", "접속", "M3 5V10H8M3 10A9 9 0 1 1 4 17M12 7V12L16 14"),
@@ -2026,6 +2037,7 @@ class Handler(BaseHTTPRequestHandler):
                  "/agent": lambda: agent_page(self.token(), query), "/agent/history": lambda: agent_history(query),
                  "/agent/harness": lambda: harness_page(self.token(), query),
                  "/access": lambda: access_page(query), "/rules": rules_page,
+                 "/reputation": lambda: reputation.page(sys.modules[__name__], self.token(), query),
                  "/policies": lambda: policy.page(sys.modules[__name__],self.token(),query),
                  "/admin-ips": lambda: admin_ips_page(self.token(), prefill=query.get("ip", "")[:64], query=query),
                  "/events": lambda: events_page(query), "/alerts/history": lambda: alerts_history_page(query),
@@ -2050,7 +2062,7 @@ class Handler(BaseHTTPRequestHandler):
             if session:
                 record_access(session[1], "logout")
             return self.redirect("/login", cookie="")
-        if path in ("/alerts/channels", "/policies", "/admin-ips", "/agent", "/agent/harness"):
+        if path in ("/reputation", "/alerts/channels", "/policies", "/admin-ips", "/agent", "/agent/harness"):
             return self.post_settings(path)
         if path != "/login":
             return self.send_html(404, page("없음", "<main><h1>찾을 수 없습니다.</h1></main>"))
@@ -2112,6 +2124,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 return self.send_html(400, page(*channel_page(self.token(), {}, str(error)), user=user))
             return self.redirect(link(path, saved=result))
+        if path == "/reputation":
+            try:
+                reputation.change(sys.modules[__name__], form, user)
+            except ValueError as error:
+                result = reputation.page(sys.modules[__name__], self.token(), {}, str(error))
+                return self.send_html(400, page(*result, user=user))
+            return self.redirect(path)
         if path == "/policies":
             release = form.get("cmd") == "release"
             try:
@@ -2194,6 +2213,8 @@ def newest_geo_file():
 
 
 def main():
+    if sys.argv[1:2] == ["reputation-sync"]:
+        return reputation.sync(connect, sys.argv[2:])
     global USERS, DUMMY_HASH, GEO
     if sys.argv[1:2] == ["hash"]:
         name = (sys.argv[2:3] or [""])[0]
@@ -2231,6 +2252,7 @@ def main():
         if policy.SOCKET and os.path.isfile(path):
             policy.ASN = load_geo(path, asn=True)
             break
+    threading.Thread(target=reputation.scheduler, args=(connect,), daemon=True).start()
     policy.start(sys.modules[__name__])
     threading.Thread(target=ingest_forever, daemon=True).start()
     threading.Thread(target=alert_forever, daemon=True).start()

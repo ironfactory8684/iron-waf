@@ -12,3 +12,8 @@ admin-ips.log
 archive-sync.log
 admin-ips.applied
 !geoip/.gitkeep
+
+rules/reputation/set-*/
+rules/reputation/.lock
+rules/reputation/.pending
+reputation.log

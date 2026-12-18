@@ -14,6 +14,8 @@ services:
       LIMIT_LOG: /var/log/waf/limited.log
     volumes:
       - waf-audit:/var/log/waf
+      - ./rules/reputation.conf:/opt/owasp-crs/rules/REQUEST-897-REPUTATION.conf:ro
+      - ./rules/reputation:/etc/reputation:ro
   admin-init:
     <<: *python
     # Fresh named volumes are root-owned; the UI runs as the WAF UID to trim the shared log.
@@ -67,6 +69,8 @@ services:
     volumes:
       - ./admin/app.py:/app/app.py:ro
       - ./admin/webhooks.py:/app/webhooks.py:ro
+      - ./admin/reputation.py:/app/reputation.py:ro
+      - ./admin/threat_intel.py:/app/threat_intel.py:ro
       - ./admin/policy.py:/app/policy.py:ro
       - ./admin/policy.js:/app/policy.js:ro
       - ./admin/agent.py:/app/agent.py:ro
